@@ -35,3 +35,10 @@ entries:
       for small decode batches.
     model: mistral-large-4
     hardware: [Ascend 950]
+  - category: performance
+    text: >-
+      Improved single-head sparse indexer RoPE for Mistral Large 4 on Ascend 950.
+      In a single-card BF16 kernel benchmark at 8,192 tokens, interleaved RoPE
+      device time decreased from 40.49 to 4.25 microseconds.
+    model: mistral-large-4
+    hardware: [Ascend 950]

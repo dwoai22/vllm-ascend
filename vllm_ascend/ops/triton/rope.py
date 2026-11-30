@@ -17,6 +17,7 @@
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.device import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.triton_utils import get_ub_size_bytes, get_vectorcore_num
 
 _FP8_E4M3_MAX = 448.0
@@ -783,7 +784,7 @@ def rope_forward_triton_siso(
             # If rope_dim is not specified, we assume that input cos/sin is not
             # duplicated to rope_dim, which means rope_dim == cos.shape[-1] * 2
             rope_dim = cos.shape[-1] * 2
-        if n_head == 1:
+        if n_head == 1 and get_current_hardware_profile().supports(HardwareCapability.SISO_ROPE_TOKEN_TILING):
             # The DSA indexer K path passes [tokens, 1, head_dim]; one head collapses
             # the per-head tile to pad_rope_dim // 2 lanes, so tile over tokens instead.
             block_m = _siso_token_block_size(num_tokens, num_vectorcore)

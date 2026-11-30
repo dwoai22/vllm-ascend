@@ -8,10 +8,10 @@ Source: `vllm_ascend/ops/triton/rope.py` (wrapper: `rope_forward_triton_siso`).
 - **Formula**: Compute `y0 = x0 * cos - x1 * sin` and `y1 = x1 * cos + x0 * sin` in FP32, then cast back to the input dtype. NeoX pairs the two contiguous halves of the rotary prefix. The interleaved layout pairs adjacent even and odd elements. The unrotated tail is preserved.
 - **Algorithm flow**:
   1. Make the input contiguous as needed, select the rotation-table mode, and use the provided rotary dimension.
-  2. For one head with preselected tables, tile across token rows. Each program reads separate cosine and sine coefficients for each row and masks tail rows and padded rotary lanes.
+  2. On Ascend950PR/950DT (A5), for one head with preselected tables, tile across token rows. Each program reads separate cosine and sine coefficients for each row and masks tail rows and padded rotary lanes.
   3. Choose a power-of-two token tile from the ratio of tokens to vector cores, bounded by 16 and 128. These bounds were measured on a 64-vector-core Ascend950DT at rotary dimension 64 in BF16. The floor reduces per-program overhead for small batches.
-  4. For multiple heads or indexed cache inputs, use the existing kernel. It tiles over heads and loops over rows with at most one program per vector core.
-- **Supported modes**: The wrapper serves the existing Ascend SISO RoPE call sites. The token-tiled path has eager operator validation on Ascend950DT in FP16 and BF16. A2/A3 and ACL graph capture and replay for this path remain unverified.
+  4. On other hardware, or for multiple heads or indexed cache inputs, use the per-head kernel. It tiles over heads and loops over rows with at most one program per vector core.
+- **Supported modes**: The wrapper serves the existing Ascend SISO RoPE call sites. The token-tiled path has eager operator validation on Ascend950DT in FP16 and BF16. A2 and A3 use the per-head path. On A3, large interleaved token tiles exceeded the unified buffer and tiny batches ran slower. ACL graph capture and replay for the token-tiled path remain unverified.
 
 ## Parameters
 
@@ -37,7 +37,7 @@ Source: `vllm_ascend/ops/triton/rope.py` (wrapper: `rope_forward_triton_siso`).
 
 ## Test Cases
 
-The SISO test compares against a native PyTorch reference with `atol=rtol=1e-3`. Single-head cases cover both layouts and dtypes across decode and prefill sizes, partial and full rotary widths, a non-power-of-two width, and masked tails. The 2,048-token and 8,191-token cases exercise intermediate and large tile sizes.
+The SISO test compares against a native PyTorch reference with `atol=rtol=1e-3`. Single-head cases cover both layouts and dtypes across decode and prefill sizes, partial and full rotary widths, a non-power-of-two width, and masked tails. On A5, the 2,048-token and 8,191-token cases exercise intermediate and large tile sizes. On A3, the 8,191- and 8,192-token interleaved cases cover the fallback in FP16 and BF16.
 
 ```bash
 python3 -m pytest --confcutdir=tests/e2e/nightly/single_node/ops -q \
