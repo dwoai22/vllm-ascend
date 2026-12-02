@@ -209,6 +209,28 @@ def test_pcp_dcp_selects_one_complete_replica_group() -> None:
     assert result == [(2, [10], [20]), (3, [11], [20])]
 
 
+@pytest.mark.parametrize(
+    ("local_dcp_size", "tp_rank", "expected_blocks"),
+    [(1, 0, [(2, 10), (3, 11)]), (2, 0, [(2, 10)]), (2, 1, [(1, 10)])],
+)
+def test_transfer_bucket_selects_dcp_replica_and_preserves_stripes(local_dcp_size, tp_rank, expected_blocks) -> None:
+    thread = make_thread(tp_size=local_dcp_size, tp_rank=tp_rank, dcp_size=local_dcp_size, dcp_rank=tp_rank)
+    buckets, request_ids = thread._build_transfer_block_buckets(
+        make_pp_metadata(),
+        [(0, 0)],
+        {(0, 0): [[0, 1, 2, 3]]},
+        1,
+        2,
+        {"request": make_req_meta(remote=([20],))},
+        {},
+    )
+
+    assert buckets == {
+        (0, rank): {0: {(0, 0): [("request", [local_block], [20])]}} for rank, local_block in expected_blocks
+    }
+    assert request_ids == {(0, rank): {"request"} for rank, _ in expected_blocks}
+
+
 def test_pcp2_tp4_full_dcp_block_order_matches_vllm_rank_order() -> None:
     for worker_rank, dcp_rank in enumerate(vllm_dcp_ranks_by_worker(4, 2, 8)):
         tp_rank, pcp_rank = divmod(worker_rank, 2)
@@ -643,8 +665,8 @@ def test_qsa_compressed_pull_mapping_accepts_prefill_only_pcp(
         transfer_block_ids_by_spec={},
     )
 
-    assert buckets[(0, 0)][0][(0, 0)] == [("request", [2, 3, 4, 5], [10, 11, 12, 13])]
-    assert request_ids == {(0, 0): {"request"}}
+    assert buckets[(1, 0)][0][(0, 0)] == [("request", [2, 3, 4, 5], [10, 11, 12, 13])]
+    assert request_ids == {(1, 0): {"request"}}
 
 
 def test_unsharded_fa_uses_tp_transfer_with_global_dcp() -> None:
@@ -2674,6 +2696,42 @@ def test_pull_modes_preserve_addresses_and_select_read_granularity(mode, read_co
     assert [length for call in calls for length in call.args[3]] == [256, 256]
     assert thread.get_and_clear_finished_requests() == KVConnectorTransferResults(finished_recving={"a", "b"})
     assert all(call.args[0] == thread._execute_tp_transfer_bucket for call in thread.executor.submit.call_args_list)
+
+
+@pytest.mark.parametrize("mode", ["request", "batch"])
+@pytest.mark.parametrize(
+    ("tp_rank", "pcp_rank", "expected_ranks"),
+    [(0, 0, (0, 3)), (0, 1, (1, 0)), (1, 0, (2, 1))],
+)
+def test_pull_modes_route_replicas_by_request_and_worker(mode, tp_rank, pcp_rank, expected_ranks) -> None:
+    thread = make_thread(pull_transfer_mode=mode, tp_size=2, pcp_size=2, tp_rank=tp_rank, pcp_rank=pcp_rank)
+    remote_metadata = make_metadata_groups(tp_size=4)
+    thread._get_remote_metadata = MagicMock(return_value=remote_metadata)
+    thread.remote_tp_rank_groups = {"engine-p": {0: {(0, 0): [[0, 1, 2, 3]]}}}
+    thread.remote_layer_index_pairs = {"engine-p": {0: [(0, 0)]}}
+
+    def submit(*_args: object) -> Future[None]:
+        finished: Future[None] = Future()
+        finished.set_result(None)
+        return finished
+
+    thread.executor = MagicMock()
+    thread.executor.submit.side_effect = submit
+
+    requests = {"request-a": make_req_meta(), "request-b": make_req_meta()}
+    expected_by_request = dict(zip(requests, expected_ranks))
+    for group in (requests, dict(reversed(requests.items())), {"request-b": requests["request-b"]}):
+        thread.executor.submit.reset_mock()
+        thread.add_requests("engine-p", group)
+        thread._process_next()
+
+        picked_ranks = {
+            request_id: call.args[3]
+            for call in thread.executor.submit.call_args_list
+            for request_id, _, _ in call.args[-1][0][(0, 0)]
+        }
+        assert picked_ranks == {request_id: expected_by_request[request_id] for request_id in group}
+        assert thread.get_and_clear_finished_requests() == KVConnectorTransferResults(finished_recving=set(group))
 
 
 @pytest.mark.parametrize("failure", ["submit", "read"])

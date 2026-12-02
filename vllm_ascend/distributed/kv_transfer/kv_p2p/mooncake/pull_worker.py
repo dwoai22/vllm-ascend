@@ -48,6 +48,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     SizedDict,
     ensure_zmq_recv,
     ensure_zmq_send,
+    string_to_int64_hash,
     worker_rank_to_dcp_rank,
     zmq_ctx,
 )
@@ -220,10 +221,10 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                     self._finish_request(request_id, request, True)
                 return
 
-            for selection_index, (request_id, request) in enumerate(requests.items()):
+            for request_id, request in requests.items():
                 try:
                     futures, error = self._submit_transfer_group(
-                        remote_engine_id, remote_metadata, {request_id: request}, selection_index
+                        remote_engine_id, remote_metadata, {request_id: request}
                     )
                     # Partial submission failures must drain already submitted READs too.
                     self._track_request(request_id, request, futures, error)
@@ -664,7 +665,6 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         remote_engine_id: str,
         remote_metadata: MooncakeTransferMetadataGroups,
         requests: dict[str, ReqMeta],
-        selection_index_offset: int = 0,
     ) -> tuple[dict[Future[None], tuple[int, int, int, set[str]]], Exception | None]:
         """Submit buckets, retaining submitted futures if a later submission fails."""
         # Cache block mappings for this producer-engine batch:
@@ -699,7 +699,6 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                     remote_metadata.dcp_size,
                     requests,
                     transfer_block_ids_by_spec,
-                    selection_index_offset=selection_index_offset,
                 )
                 for (remote_pcp_rank, remote_tp_rank), transfer_entries_by_spec in transfer_block_buckets.items():
                     request_ids = request_ids_by_remote_rank[(remote_pcp_rank, remote_tp_rank)]
@@ -740,7 +739,6 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                 list[tuple[int, list[int], list[int]]],
             ],
         ],
-        selection_index_offset: int = 0,
     ) -> tuple[
         dict[tuple[int, int], dict[int, dict[tuple[int, int], list[tuple[str, list[int], list[int]]]]]],
         dict[tuple[int, int], set[str]],
@@ -759,9 +757,10 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         # (remote_pcp_rank, remote_tp_rank) -> requests with at least one
         # transfer entry in the bucket.
         request_ids_by_remote_rank: dict[tuple[int, int], set[str]] = {}
-        for selection_index, (request_id, request_metadata) in enumerate(
-            requests.items(), start=selection_index_offset
-        ):
+        local_worker_rank = self.tp_rank * self.pcp_size + self.pcp_rank
+        for request_id, request_metadata in requests.items():
+            # Spread reads across replicas by request and offset workers that need the same cache piece.
+            selection_index = string_to_int64_hash(request_id) + local_worker_rank
             request_block_ids_by_spec = transfer_block_ids_by_spec.setdefault(request_id, {})
             for local_layer_index, remote_layer_index in layer_pairs:
                 spec_index = self.spec_indices[local_layer_index]
@@ -847,7 +846,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         return [block_id * scale + offset for block_id in block_ids for offset in range(scale)]
 
     def _select_remote_tp_rank(self, candidate_tp_ranks: list[int], selection_index: int) -> int:
-        """Select a replicated producer TP rank using round-robin."""
+        """Select one eligible producer worker for a replicated cache piece."""
         return candidate_tp_ranks[selection_index % len(candidate_tp_ranks)]
 
     def _compute_group_block_ids(
