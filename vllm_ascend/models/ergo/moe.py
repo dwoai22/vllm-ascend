@@ -14,12 +14,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-"""Ergo feed-forward layers for Ascend.
+"""Ergo MoE layer for Ascend.
 
-The leading layer is a dense non-gated ReLU² MLP. The MoE layers route with
-biased-sigmoid top-k, run non-gated ReLU² experts, RMS-normalize every route
-with its own expert scale before the weighted sum, and add a tensor-parallel
-shared expert whose own output norm is applied at the block boundary.
+Routes with biased-sigmoid top-k, runs non-gated ReLU² experts, RMS-normalizes
+every route with its own expert scale before the weighted sum, and adds a
+tensor-parallel shared expert whose own output norm is applied at the block
+boundary. The dense leading layer is upstream's portable ``ErgoMLP``.
 
 Ergo's per-route norm sits between the expert GEMM and the top-k sum, which the
 Ascend MoE communication path has no hook for, so the routed experts run here
@@ -44,31 +44,6 @@ from vllm.models.ergo.configs import ErgoConfig
 from vllm.models.ergo.nvidia.norm import ErgoNormScale
 
 from . import ops
-
-
-class ErgoMLP(nn.Module):
-    """Dense ReLU² FFN of the leading dense layer."""
-
-    def __init__(self, config: ErgoConfig, prefix: str) -> None:
-        super().__init__()
-        assert config.first_dense_intermediate_size is not None
-        self.up = ColumnParallelLinear(
-            config.hidden_size,
-            config.first_dense_intermediate_size,
-            bias=False,
-            prefix=f"{prefix}.up",
-        )
-        self.down = RowParallelLinear(
-            config.first_dense_intermediate_size,
-            config.hidden_size,
-            bias=False,
-            prefix=f"{prefix}.down",
-        )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        up, _ = self.up(x)
-        output, _ = self.down(ops.relu2(up))
-        return output
 
 
 class ErgoMoE(nn.Module):

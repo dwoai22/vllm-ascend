@@ -35,12 +35,13 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 from vllm.models.ergo.configs import ErgoConfig
+from vllm.models.ergo.nvidia.moe import ErgoMLP, non_expert_linear_quant_config
 from vllm.models.ergo.nvidia.norm import ErgoResidual
 from vllm.sequence import IntermediateTensors
 
 from . import ops
 from .attention import ErgoAttention
-from .moe import ErgoMLP, ErgoMoE
+from .moe import ErgoMoE
 
 
 class ErgoDecoderLayer(nn.Module):
@@ -51,12 +52,14 @@ class ErgoDecoderLayer(nn.Module):
             raise NotImplementedError("Dense Ergo models are not supported yet")
         hidden_size = config.hidden_size
         eps = config.rms_norm_eps
+        # Ergo checkpoints quantize only the routed experts.
+        linear_quant_config = non_expert_linear_quant_config(vllm_config.quant_config)
         self.attention_norm = RMSNorm(hidden_size, eps, dtype=torch.float32)
         self.attention = ErgoAttention(
             config,
             layer_id,
             vllm_config.cache_config,
-            vllm_config.quant_config,
+            linear_quant_config,
             prefix=f"{prefix}.attention",
         )
         self.post_attention_norm = RMSNorm(hidden_size, eps, dtype=torch.float32)
@@ -66,7 +69,7 @@ class ErgoDecoderLayer(nn.Module):
         if config.is_moe_layer(layer_id):
             self.feed_forward = ErgoMoE(vllm_config, config, prefix=f"{prefix}.feed_forward")
         else:
-            self.feed_forward = ErgoMLP(config, prefix=f"{prefix}.feed_forward")
+            self.feed_forward = ErgoMLP(config, linear_quant_config, prefix=f"{prefix}.feed_forward")
         self.post_ffn_norm = RMSNorm(hidden_size, eps, dtype=torch.float32)
         self.post_ffn_residual = ErgoResidual(hidden_size)
 

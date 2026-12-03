@@ -13,6 +13,7 @@ import types
 
 import pytest
 import torch
+import vllm.models.ergo.nvidia.attention as upstream_attention
 from torch import nn
 from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 from vllm.distributed import init_distributed_environment, initialize_model_parallel
@@ -20,13 +21,13 @@ from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding
 from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 from vllm.models.ergo.configs import ErgoConfig
+from vllm.models.ergo.nvidia.moe import ErgoMLP
 from vllm.models.ergo.nvidia.norm import ErgoResidual
 from vllm.utils.torch_utils import set_default_torch_dtype
 
-import vllm_ascend.models.ergo.attention as ergo_attention
 from vllm_ascend.models.ergo import ops
 from vllm_ascend.models.ergo.model import ErgoForCausalLM
-from vllm_ascend.models.ergo.moe import ErgoMLP, ErgoMoE
+from vllm_ascend.models.ergo.moe import ErgoMoE
 
 EPS = 1e-6
 HIDDEN = 32
@@ -337,7 +338,7 @@ def test_moe_parameters_cover_the_checkpoint_keys(cpu_vllm_config):
 
 
 def test_dense_parameters_cover_the_checkpoint_keys(cpu_vllm_config):
-    layer = ErgoMLP(_hf_config(), prefix="feed_forward")
+    layer = ErgoMLP(_hf_config(), None, prefix="feed_forward")
     params = {f"model.layers.0.feed_forward.{n}" for n, _ in layer.named_parameters()}
     assert params == _mapped_names(DENSE_LAYER_KEYS)
 
@@ -479,7 +480,7 @@ class _SDPAAttention(nn.Module):
 
 @pytest.fixture
 def cpu_model(cpu_vllm_config, monkeypatch):
-    monkeypatch.setattr(ergo_attention, "Attention", _SDPAAttention)
+    monkeypatch.setattr(upstream_attention, "Attention", _SDPAAttention)
     return ErgoForCausalLM(vllm_config=cpu_vllm_config, prefix="")
 
 
