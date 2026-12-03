@@ -147,3 +147,10 @@ def register_model():
         "Step5MTP",
         "vllm_ascend.models.step5.mtp:AscendStep5MTP",
     )
+    # Ascend Ergo: the upstream implementation builds its sublayer boundaries and
+    # its per-route expert norm from CUDA and Triton kernels; this one uses the
+    # NPU attention/linear layers with torch equivalents of those kernels.
+    ModelRegistry.register_model(
+        "ErgoForCausalLM",
+        "vllm_ascend.models.ergo:ErgoForCausalLM",
+    )

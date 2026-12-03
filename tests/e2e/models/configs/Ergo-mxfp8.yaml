@@ -1,0 +1,26 @@
+# Accuracy has not been measured on Ascend hardware: the metric values below are
+# placeholders. Replace them with the results of the first NPU run before adding
+# this file to accuracy.txt, which is the list the accuracy job reads.
+model_name: "Amazon-FMR/Ergo-mxfp8"
+model_type: "vllm"
+hardware: "Atlas A2 Series"
+
+serve:
+  tensor_parallel_size: 8
+  dtype: bfloat16
+  max_model_len: 32768
+  gpu_memory_utilization: 0.9
+  trust_remote_code: false
+
+tasks:
+- name: "gsm8k"
+  metrics:
+  - name: "exact_match,strict-match"
+    value: 0.0
+  - name: "exact_match,flexible-extract"
+    value: 0.0
+
+num_fewshot: 5
+apply_chat_template: true
+fewshot_as_multiturn: true
+batch_size: "auto"
