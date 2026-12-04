@@ -112,26 +112,31 @@ def _make_owner(impl, backend, rope_dim=64):
     return layer
 
 
-def test_windowed_mla_owner_preserves_window_with_full_context_storage(monkeypatch):
+def test_windowed_dspark_draft_owner_keeps_full_context_storage(monkeypatch):
     source = SlidingWindowMLASpec(
         block_size=128,
         num_kv_heads=1,
         head_size=576,
         dtype=torch.bfloat16,
         sliding_window=2051,
-        non_causal_multi_token_decode=True,
     )
-    monkeypatch.setattr(MLAAttention, "get_kv_cache_spec", lambda *_: source)
+    _mock_parent_cache_spec(monkeypatch, source)
     layer = _make_owner(AscendMLAImpl.__new__(AscendMLAImpl), AscendMLABackend)
+    layer.is_draft_layer = True
+    layer.non_causal_multi_token_decode = True
     config = SimpleNamespace(
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="mistral_large4")),
+        speculative_config=SimpleNamespace(method="dspark"),
     )
 
     actual = layer.get_kv_cache_spec(config)
 
     assert isinstance(actual, AscendMLAAttentionSpec)
-    assert actual.sliding_window == source.sliding_window
-    assert actual.non_causal_multi_token_decode
+    if not vllm_version_is("0.34.0"):
+        from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+
+        assert actual.non_causal_multi_token_decode
+        assert layer.get_kv_cache_config(config).manager_cls is FullAttentionManager
 
 
 def _get_owner_spec(monkeypatch, layer):

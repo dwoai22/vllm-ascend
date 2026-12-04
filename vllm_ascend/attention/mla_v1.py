@@ -199,9 +199,9 @@ class AscendMLAAttention(MLAAttention):
                 if (
                     is_draft
                     and config.manager_cls is SlidingWindowManager
-                    and getattr(speculative_config, "method", None) == "dflash"
+                    and getattr(speculative_config, "method", None) in ("dflash", "dspark")
                 ):
-                    # DFlash precomputes every context row. Its attention kernel applies the window.
+                    # The draft precomputes every context row. Its attention kernel applies the window.
                     manager_config = FullAttentionManager.config()
             return replace(config, spec=spec, manager_config=manager_config, is_draft=is_draft)
 
