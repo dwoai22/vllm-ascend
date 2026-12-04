@@ -147,6 +147,7 @@ def test_quant_flashmla_external_forward_passes_descales(monkeypatch):
         used_q=torch.ones(2, dtype=torch.int32),
         schedule=torch.zeros((2, 64), dtype=torch.int32),
         attn_mask=None,
+        draft_window=None,
     )
     impl = SimpleNamespace(
         use_quant_flashmla=True,

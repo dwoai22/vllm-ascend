@@ -389,6 +389,7 @@ def test_quant_flashmla_decode_prolog_writes_c8_cache_and_passes_packed_q(fallba
     history = torch.full((2, 128, 1, 576), -8.0).to(fp8)
     flash = SimpleNamespace(
         slots=torch.tensor([1, 128, -1]),
+        draft_window=None,
         query=torch.zeros(tokens, heads, 576).to(fp8),
         adapter=SimpleNamespace(attention=Mock(return_value=(torch.ones(heads, tokens, 512), None))),
         block_table=object(),

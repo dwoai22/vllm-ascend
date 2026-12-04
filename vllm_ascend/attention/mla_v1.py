@@ -3416,13 +3416,14 @@ class AscendMLAImpl(MLAAttentionImpl):
                     "k_descale": self.fak_descale_float.view(1),
                 }
             query = packed_query
+        inputs = flash.draft_window or flash
         latent, _ = flash.adapter.attention(
             query,
             fused_cache,
-            block_table=flash.block_table,
-            cache_seqlens=flash.cache_lens,
-            cu_seqlens_q=flash.cu,
-            seqused_q=flash.used_q,
+            block_table=inputs.block_table,
+            cache_seqlens=inputs.cache_lens,
+            cu_seqlens_q=inputs.cu,
+            seqused_q=inputs.used_q,
             metadata=flash.schedule,
             attn_mask=flash.attn_mask,
             **output_kwargs,
