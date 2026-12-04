@@ -1346,9 +1346,16 @@ class AscendMLAImpl(MLAAttentionImpl):
             return False
         dcp_size = config.parallel_config.decode_context_parallel_size
         if self.sliding_window is not None:
-            # Only DFlash supplies the valid per-request Q prefix for BAND.
+            # DFlash supplies the valid per-request Q prefix for BAND; non-causal
+            # DSpark drafts run each query as its own row (FlashMLADraftWindow).
             # DCP's history pass uses a different, non-causal mask.
-            return dflash_draft_window and self.sliding_window > 0 and dcp_size == 1 and get_flashmla_ops() is not None
+            dspark_draft = method == "dspark" and (self.is_draft_model or backends.model_tag == "dspark_head")
+            return (
+                (dflash_draft_window or dspark_draft)
+                and self.sliding_window > 0
+                and dcp_size == 1
+                and get_flashmla_ops() is not None
+            )
         # Replicated DSpark queries keep PCP=1 in their config, but reuse the
         # physical PCP group. Its ranks carry the same Q heads, so history
         # gathers only distinct TP heads, as _dcp_all_gather_fragments does.

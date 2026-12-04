@@ -20,6 +20,7 @@ from vllm_ascend.device.hardware_profile import HardwareCapability
 def _selector_impl(**attrs):
     impl = AscendMLAImpl.__new__(AscendMLAImpl)
     impl.sliding_window = None
+    impl.is_draft_model = False
     impl.__dict__.update(attrs)
     return impl
 
@@ -105,9 +106,13 @@ def test_flashmla_selection_requires_operator_and_supported_mla_config(monkeypat
     config.speculative_config = SimpleNamespace(method="dspark")
     assert AscendMLAImpl._can_use_flashmla(impl)
     impl.sliding_window = 2048
+    assert not AscendMLAImpl._can_use_flashmla(impl)  # A windowed target layer.
+    impl.is_draft_model = True
+    assert AscendMLAImpl._can_use_flashmla(impl)
     config.parallel_config.decode_context_parallel_size = 8
     assert not AscendMLAImpl._can_use_flashmla(impl)
     config.parallel_config.decode_context_parallel_size = 1
+    impl.is_draft_model = False
     impl.sliding_window = None
     config.speculative_config = None
     monkeypatch.setattr(mla_v1, "enable_sfa", lambda _config: False)
