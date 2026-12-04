@@ -186,7 +186,6 @@ def build_qwen4_kv_cache_layout(
     }
     owner_group_ids: dict[str, int] = {}
     unknown: list[tuple[str, KVCacheSpec]] = []
-    missing_member_specs: list[str] = []
     for group_id, group in enumerate(kv_cache_groups):
         for layer_name, spec in get_group_layer_layouts(group).items():
             owner_group_ids[layer_name] = group_id
