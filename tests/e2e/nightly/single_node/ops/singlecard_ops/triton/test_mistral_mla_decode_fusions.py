@@ -240,6 +240,7 @@ def test_indexer_query_matches_reference(tokens, packed, width, scalar_dtype, pa
     rotated = torch_npu.npu_interleave_rope(scaled[..., :64].unsqueeze(2), cosine, sine).squeeze(2)
     expected = torch.cat((torch.stack(rotated.chunk(2, dim=-1), dim=-1).flatten(-2), scaled[..., 64:]), dim=-1)
     assert_bf16_accuracy(actual, expected)
+    torch.testing.assert_close(actual[..., 64:], scaled[..., 64:], rtol=0, atol=0)
     torch.testing.assert_close(actual_weights, weights, rtol=0, atol=0)
     assert actual.is_contiguous() and actual_weights.is_contiguous()
     # A single-row stride-160 view is logically contiguous and can be aliased.

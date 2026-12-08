@@ -52,8 +52,9 @@
 
 - **Origin**: new fusion of Mistral Indexer SSMax, non-NeoX
   `rope_forward_triton_siso`, and scoring-weight packing.
-- **Differences**: adjacent-pair interleaved output is preserved; BF16
-  intermediate SSMax rounding is retained with floating-point fusion disabled.
+- **Differences**: SSMax and query scaling use BF16 arithmetic. RoPE rotates
+  adjacent pairs in FP32 and stores interleaved BF16 output. Floating-point
+  fusion is disabled to preserve the separate SSMax rounding steps.
   The NPU reference converts the split-half result of
   `npu_interleave_rope` back to interleaved coordinates for comparison.
 
@@ -62,7 +63,8 @@
 Tests cover contiguous and stride-160 weights, 32/64-wide and padded RoPE
 tables, BF16/FP32 scaling inputs (including FP32 logs with BF16 parameters),
 decode batches and an 8192-token prefill shape, and
-fallbacks. Query arithmetic uses both BF16 criteria: at least 99% within
+fallbacks. The non-RoPE tail must match the BF16 SSMax reference exactly.
+The complete query uses both BF16 criteria: at least 99% within
 `atol=rtol=2**-6`, maximum absolute error at most 1. Packed weights and input
 immutability use exact comparison. Aliasing is asserted separately.
 The single-row stride-160 case remains logically contiguous and returns the
@@ -86,7 +88,7 @@ if prepared is not None:
 
 ## Validation results
 
-The Indexer Q device suite passed 17 cases, covering both tilings, packed and contiguous weights, mixed parameter dtypes, fallback, and changed-input packed-weight graph replay. The device validation used Ascend 950DT, CANN 9.3.0 and vLLM 0.34.0.
+Before the native BF16 arithmetic change, the Indexer Q device suite passed 17 cases, covering both tilings, packed and contiguous weights, mixed parameter dtypes, fallback, and changed-input packed-weight graph replay. The device validation used Ascend 950DT, CANN 9.3.0 and vLLM 0.34.0.
 
 The paired operator benchmark used nine AB/BA groups and 20 calls per group. Synchronized wall medians include Python, allocation and dispatch.
 

@@ -8,8 +8,6 @@ from vllm.triton_utils import tl, triton
 
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
 
-from .mla_q import _round_bf16
-
 _HEADS = 32
 _HEAD_DIM = 128
 _ROPE_DIM = 64
@@ -30,7 +28,6 @@ def _fused_indexer_query_kernel(
     tokens,
     COS_STRIDE: tl.constexpr,
     SIN_STRIDE: tl.constexpr,
-    WEIGHT_STRIDE: tl.constexpr,
     HEADS: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     ROPE_DIM: tl.constexpr,
@@ -45,28 +42,29 @@ def _fused_indexer_query_kernel(
         head_tile = tile % head_tiles
         heads = head_tile * HEAD_TILE + tl.arange(0, HEAD_TILE)
         row = (token * HEADS + heads[:, None]) * HEAD_DIM
-        log_pos = _round_bf16(tl.load(log_positions_ptr + token).to(tl.float32))
-        slope = _round_bf16(tl.load(scale_weight_ptr + heads).to(tl.float32))
-        bias = _round_bf16(tl.load(scale_bias_ptr + heads).to(tl.float32))
-        # Preserve the BF16 rounding after each original SSMax operation.
-        scale = _round_bf16(_round_bf16(log_pos * slope) + bias)[:, None]
+        log_pos = tl.load(log_positions_ptr + token).to(tl.bfloat16)
+        slope = tl.load(scale_weight_ptr + heads).to(tl.bfloat16)
+        bias = tl.load(scale_bias_ptr + heads).to(tl.bfloat16)
+        # Keep the BF16 multiply and add separate to match SSMax.
+        scale = log_pos * slope
+        scale = (scale + bias)[:, None]
 
         left = row + 2 * pair[None, :]
         right = left + 1
-        x = _round_bf16(tl.load(query_ptr + left).to(tl.float32) * scale)
-        y = _round_bf16(tl.load(query_ptr + right).to(tl.float32) * scale)
+        x = (tl.load(query_ptr + left) * scale).to(tl.float32)
+        y = (tl.load(query_ptr + right) * scale).to(tl.float32)
         c = tl.load(cos_ptr + token * COS_STRIDE + pair).to(tl.float32)[None, :]
         s = tl.load(sin_ptr + token * SIN_STRIDE + pair).to(tl.float32)[None, :]
-        tl.store(query_out_ptr + left, _round_bf16(x * c - y * s))
-        tl.store(query_out_ptr + right, _round_bf16(y * c + x * s))
+        tl.store(query_out_ptr + left, (x * c - y * s).to(tl.bfloat16))
+        tl.store(query_out_ptr + right, (y * c + x * s).to(tl.bfloat16))
         offset = row + tail[None, :]
-        tl.store(query_out_ptr + offset, _round_bf16(tl.load(query_ptr + offset).to(tl.float32) * scale))
+        tl.store(query_out_ptr + offset, tl.load(query_ptr + offset) * scale)
 
         if PACK_WEIGHTS:
             # One tile owns the entire aligned 64-byte output row.
             if head_tile == 0:
                 weight_columns = tl.arange(0, HEADS)
-                values = tl.load(weights_ptr + token * WEIGHT_STRIDE + weight_columns)
+                values = tl.load(weights_ptr + token * (HEAD_DIM + HEADS) + weight_columns)
                 tl.store(weights_out_ptr + token * HEADS + weight_columns, values)
 
 
@@ -80,13 +78,12 @@ def try_fused_indexer_query(
     sin: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Prepare the Indexer query and contiguous score weights on supported layouts."""
-    if query.ndim != 3:
+    if query.shape[1:] != (_HEADS, _HEAD_DIM):
         return None
-    tokens, heads, head_dim = query.shape
+    tokens = query.shape[0]
     pack_weights = not weights.is_contiguous()
     if (
         tokens == 0
-        or (heads, head_dim) != (_HEADS, _HEAD_DIM)
         or query.device.type != "npu"
         or query.dtype != torch.bfloat16
         or not query.is_contiguous()
@@ -133,7 +130,6 @@ def try_fused_indexer_query(
         tokens,
         cos.stride(0),
         sin.stride(0),
-        weights.stride(0),
         _HEADS,
         _HEAD_DIM,
         _ROPE_DIM,
