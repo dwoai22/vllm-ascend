@@ -1370,8 +1370,11 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         if self._sender_executor is not None:
             self._sender_executor.shutdown(wait=True)
             self._sender_executor = None
+        # Cancel every queue before joining so stalled decoders time out in parallel.
         for pool in self._done_executors.values():
-            pool.executor.shutdown(wait=True, cancel_futures=True)
+            pool.executor.shutdown(wait=False, cancel_futures=True)
+        for pool in self._done_executors.values():
+            pool.executor.shutdown(wait=True)
         self._done_executors.clear()
         if self._zmq_context is not None:
             self._zmq_context.destroy(linger=0)

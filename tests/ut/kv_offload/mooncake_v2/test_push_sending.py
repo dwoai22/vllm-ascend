@@ -165,6 +165,15 @@ def wait_for_completions(worker):
                 destination.completion.result(timeout=3)
 
 
+def submit_done(worker, request_id, address):
+    target = dict(destination_message(), request_id=request_id, completion_address=address)
+    metadata = MooncakeConnectorMetadata()
+    metadata.push_aborted_requests[request_id] = target_params(target)
+    worker.start_load_kv(metadata)
+    worker.wait_for_save()
+    return worker._reqs_send_state[request_id].destinations[(0, 0, 0)].completion
+
+
 @pytest.fixture
 def worker(monkeypatch, request):
     spec = Mock(spec=push_worker.FullAttentionSpec)
@@ -1333,28 +1342,20 @@ def test_done_executor_retires_idle_addresses(worker, monkeypatch):
             assert release.wait(5)
         return True
 
-    def submit_done(request_id, address):
-        target = dict(destination_message(), request_id=request_id, completion_address=address)
-        metadata = MooncakeConnectorMetadata()
-        metadata.push_aborted_requests[request_id] = target_params(target)
-        worker.start_load_kv(metadata)
-        worker.wait_for_save()
-        return worker._reqs_send_state[request_id].destinations[(0, 0, 0)].completion
-
     monkeypatch.setattr(worker, "_send_done", done)
     busy_address = "tcp://127.0.0.1:9001"
     try:
-        blocked = submit_done("blocked", busy_address)
+        blocked = submit_done(worker, "blocked", busy_address)
         assert entered.wait(2)
-        queued = submit_done("queued", busy_address)
+        queued = submit_done(worker, "queued", busy_address)
         busy_pool = worker._done_executors[busy_address]
         for port in (9002, 9003, 9004):
             address = f"tcp://127.0.0.1:{port}"
-            assert submit_done("complete", address).result(timeout=2)
+            assert submit_done(worker, "complete", address).result(timeout=2)
             assert worker.get_transfer_results().finished_sending == {"complete"}
             pool = worker._done_executors[address]
             now += idle_timeout / 2
-            assert submit_done("reused", address).result(timeout=2)
+            assert submit_done(worker, "reused", address).result(timeout=2)
             assert worker._done_executors[address] is pool
             assert worker.get_transfer_results().finished_sending == {"reused"}
             now += idle_timeout / 2
@@ -1376,6 +1377,37 @@ def test_done_executor_retires_idle_addresses(worker, monkeypatch):
     now += idle_timeout
     worker.get_transfer_results()
     assert not worker._done_executors
+
+
+def test_shutdown_cancels_queued_done_for_stalled_decoders(worker, monkeypatch):
+    monkeypatch.setattr(push_worker, "_DONE_MAX_WORKERS", 1)
+    monkeypatch.setattr(push_worker.envs, "VLLM_MOONCAKE_CONNECTOR_TIMEOUT", 0.05)
+    send_done = push_worker.MooncakePushConnectorWorker._send_done_batch.__get__(worker)
+    healthy = "tcp://127.0.0.1:9003"
+    monkeypatch.setattr(
+        worker,
+        "_send_done",
+        lambda params, error: params["completion_address"] == healthy or send_done([(params, error)]),
+    )
+    # Decoders that accept DONE but never ACK it.
+    with Context() as ctx, ctx.socket(SocketType.REP) as first, ctx.socket(SocketType.REP) as second:
+        stalled = []
+        for sock in (first, second):
+            sock.bind("tcp://127.0.0.1:*")
+            stalled.append(sock.getsockopt(SocketOption.LAST_ENDPOINT).decode())
+        in_flight = [submit_done(worker, f"in-flight-{i}", address) for i, address in enumerate(stalled)]
+        queued = [submit_done(worker, f"queued-{i}", address) for i, address in enumerate(stalled)]
+        assert submit_done(worker, "healthy", healthy).result(timeout=2)
+        drive(worker, lambda: all(future.running() for future in in_flight))
+
+        start = time.monotonic()
+        worker.shutdown()
+        elapsed = time.monotonic() - start
+
+    assert all(future.cancelled() for future in queued)
+    assert not any(future.result() for future in in_flight)
+    assert not worker._done_executors
+    assert elapsed < 1
 
 
 @pytest.mark.parametrize("worker", ["multi_cache"], indirect=True)
