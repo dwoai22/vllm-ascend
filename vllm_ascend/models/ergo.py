@@ -80,6 +80,8 @@ class AscendErgoForCausalLM(ergo_model.ErgoForCausalLM):
         if not isinstance(vllm_config.quant_config, AscendModelOptMxFp8Config):
             raise NotImplementedError("Ascend Ergo requires the Ergo-mxfp8 checkpoint.")
         parallel = vllm_config.parallel_config
+        if parallel.decode_context_parallel_size > 1 and not hasattr(ErgoAttention, "attention_cls"):
+            raise NotImplementedError("Ergo DCP requires a vLLM revision that supports the attention backend override.")
         if parallel.world_size_across_dp > 1 and not parallel.enable_expert_parallel:
             raise ValueError("Use --enable-expert-parallel for multi-rank Ascend Ergo.")
         if parallel.enable_eplb:
