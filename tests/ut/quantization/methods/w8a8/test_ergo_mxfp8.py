@@ -13,8 +13,10 @@ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.dataclass.moe_quant import MoEQuantParams
+from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import MoEAllGatherCombineMetadata
 from vllm_ascend.ops.fused_moe.moe_mlp import apply_moe_mlp
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
+from vllm_ascend.ops.fused_moe.token_dispatcher import DeviceOperator, TokenDispatcherWithAllGather
 from vllm_ascend.quantization.method_adapters import AscendFusedMoEMethod
 from vllm_ascend.quantization.methods.w8a8 import w8a8_mxfp8
 from vllm_ascend.quantization.quant_type import QuantType
@@ -116,7 +118,7 @@ def test_ergo_checkpoint_and_staged_expert_forward():
         layer=layer,
     )
     gmm1_output = torch.tensor([1, 2, -1, 0], dtype=torch.bfloat16)[:, None].expand(4, 64).contiguous()
-    gmm2_output = torch.tensor([2, 4, 0, 6], dtype=torch.bfloat16)[:, None].expand(4, 128).contiguous()
+    gmm2_output = torch.tensor([2, 4, 8, 6], dtype=torch.bfloat16)[:, None].expand(4, 128).contiguous()
     act_scale = torch.full((4, 1, 2), 127, dtype=torch.uint8)
     with (
         patch("vllm_ascend.ops.fused_moe.moe_mlp.maybe_record_event", return_value=None),
@@ -133,4 +135,24 @@ def test_ergo_checkpoint_and_staged_expert_forward():
         assert call.kwargs["scale"][0] is scale
         assert call.kwargs["scale_dtype"] == torch_npu.float8_e8m0fnu
     # The middle local expert got no tokens. The final row is padding.
-    torch.testing.assert_close(output[:, 0], torch.tensor([1, 3, 0, 0], dtype=torch.bfloat16))
+    torch.testing.assert_close(output[:, 0], torch.tensor([1, 3, 3, 0], dtype=torch.bfloat16))
+
+    # Token zero routes first to expert 2, then expert 0. Token one's
+    # second route belongs to another EP rank and its probability is zero here.
+    combine_metadata = MoEAllGatherCombineMetadata(
+        topk_weights=torch.tensor([[0.75, 0.25], [0.625, 0.0]]),
+        expanded_row_idx=torch.tensor([1, 0, 2], dtype=torch.int32),
+        restore_shape=torch.Size([2, 128]),
+    )
+
+    def unpermute_on_cpu(*, permuted_tokens, sorted_indices, probs):
+        restored = permuted_tokens.new_zeros((probs.numel(), permuted_tokens.size(-1)))
+        restored.index_copy_(0, sorted_indices.long(), permuted_tokens)
+        return (restored.view(*probs.shape, -1).float() * probs.float().unsqueeze(-1)).sum(dim=1)
+
+    dispatcher = TokenDispatcherWithAllGather.__new__(TokenDispatcherWithAllGather)
+    with patch.object(DeviceOperator, "npu_moe_token_unpermute", side_effect=unpermute_on_cpu):
+        combined = dispatcher.token_combine(output[:3], combine_metadata)
+
+    expected = torch.tensor([0.75 * 3 + 0.25 * 1, 0.625 * 3])[:, None].expand(2, 128)
+    torch.testing.assert_close(combined, expected)
