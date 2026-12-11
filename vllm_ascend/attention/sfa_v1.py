@@ -1041,12 +1041,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             and enable_custom_op()
         )
         if self.enable_sparse_sfa_c8:
-            cache_dtype = self.vllm_config.cache_config.cache_dtype
-            self.c8_cache_dtype = (
-                torch.float8_e4m3fn
-                if cache_dtype == "fp8_ds_mla"
-                else kv_cache_dtype_str_to_dtype(cache_dtype, self.vllm_config.model_config)
-            )
+            self.c8_cache_dtype = kv_cache_dtype_str_to_dtype(self.kv_cache_dtype, self.vllm_config.model_config)
 
         if self.enable_sparse_sfa_turboquant:
             self.sfa_qsfa_packed_kv_head_dim = get_tq_fused_slot_bytes(self.kv_lora_rank, self.qk_rope_head_dim)
