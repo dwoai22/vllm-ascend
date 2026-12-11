@@ -82,6 +82,7 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.latent import TurboQua
 from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_ND,
     ACL_FORMAT_FRACTAL_NZ,
+    SFA_C8_KV_CACHE_DTYPES,
     dispose_layer,
     enable_custom_op,
     enable_pcp_o_proj_weight_sharding,
@@ -1034,7 +1035,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         # The draft cache dtype can differ from the target config.
         self.kv_cache_dtype = self.vllm_config.cache_config.cache_dtype
         self.enable_sparse_sfa_turboquant = self.kv_cache_dtype == TURBOQUANT_CACHE_DTYPE
-        self.enable_sparse_sfa_c8 = self.kv_cache_dtype in ("int8", "fp8", "fp8_ds_mla")
+        self.enable_sparse_sfa_c8 = self.kv_cache_dtype in SFA_C8_KV_CACHE_DTYPES
         self.use_glm_int8_qsfa = (
             getattr(hf_text_config, "model_type", None) == "glm_moe_dsa"
             and get_current_hardware_profile().supports(HardwareCapability.GLM_DSA_PACKED_INT8_QSFA)

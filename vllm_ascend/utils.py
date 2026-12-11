@@ -74,6 +74,8 @@ MQA_PAGE_ROWS = (64, 128)
 _SPARSE_MQA_MAX_TOKENS = 16384
 _C1_MAX_CANDIDATE_BLOCKS = 4096  # TileLang candidate_compact_lengths
 
+SFA_C8_KV_CACHE_DTYPES = ("fp8", "int8", "fp8_ds_mla")
+
 _CUSTOM_OP_ENABLED = None
 _DEVICE_PRINT_OP_REGISTERED = False
 _CURRENT_STREAM = None
