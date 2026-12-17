@@ -35,6 +35,7 @@ from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.moe_utils import cumsum_group_list, maybe_normalize_mxfp_scale_layout
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts  # noqa: F401
+from vllm_ascend.ops.triton.expert_output_rms_norm import expert_output_rms_norm_
 from vllm_ascend.quantization.nz import mxfp8_nz
 from vllm_ascend.quantization.utils import (
     DynamicMXQuantScaleAlg,
@@ -907,14 +908,8 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
         norm_scale = getattr(layer, "expert_output_norm_scale", None)
         if norm_scale is not None:
             # Dispatch places each local expert's rows in a contiguous segment.
-            # Map rows to local slots on device, including when an expert got no tokens.
             group_ends = cumsum_group_list(mlp_compute_input.group_list, mlp_compute_input.group_list_type, 0)
-            rows = torch.arange(output.size(0), device=output.device, dtype=group_ends.dtype)
-            expert_ids = torch.searchsorted(group_ends, rows, right=True, out_int32=True)
-            valid = expert_ids < norm_scale.size(0)
-            scale = norm_scale.index_select(0, expert_ids.clamp_max(norm_scale.size(0) - 1))
-            normalized = F.rms_norm(output.float(), (output.size(-1),), eps=layer.expert_output_norm_eps)
-            output = normalized.mul_(scale).to(output.dtype).masked_fill_(~valid.unsqueeze(-1), 0)
+            expert_output_rms_norm_(output, norm_scale, group_ends, layer.expert_output_norm_eps)
         return output
 
 
