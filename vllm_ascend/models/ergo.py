@@ -4,6 +4,7 @@
 import torch
 from torch.nn import functional as F
 from vllm.config import VllmConfig
+from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.models.ergo.configs import ErgoConfig
 from vllm.models.ergo.nvidia import model as ergo_model
 from vllm.models.ergo.nvidia.attention import ErgoAttention
@@ -71,18 +72,45 @@ def _residual_norm(
     return residual, next_input
 
 
-# Upstream's decoder resolves these components from its module. Reuse its
-# checkpoint mapping, layer construction and forward with the Ascend implementations.
-ergo_model.ErgoAttention = AscendErgoAttention
-ergo_model.ErgoMoE = AscendErgoMoE
-ergo_model.residual_norm = _residual_norm
-if hasattr(ergo_model, "allreduce_residual_norm"):
-    from vllm.models.ergo.nvidia.ops import allreduce_norm
+def _allreduce_residual_norm(
+    branch: torch.Tensor,
+    residual: torch.Tensor,
+    post_weight: torch.Tensor,
+    branch_coef: torch.Tensor,
+    residual_coef: torch.Tensor,
+    next_weight: torch.Tensor,
+    eps: float,
+    workspace: ergo_model.ErgoAllReduceWorkspace | None = None,
+    shared: torch.Tensor | None = None,
+    shared_scale: torch.Tensor | None = None,
+    mxfp8: bool = False,
+    mxfp8_swizzled: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, None]:
+    if workspace is not None or mxfp8 or mxfp8_swizzled:
+        raise NotImplementedError("Ascend Ergo does not support the GPU fused all-reduce norm.")
+    if shared is None:
+        branch = tensor_model_parallel_all_reduce(branch)
+    else:
+        branch, shared = tensor_model_parallel_all_reduce(torch.cat((branch, shared))).chunk(2)
+    residual_out, next_input = _residual_norm(
+        branch, residual, post_weight, branch_coef, residual_coef, next_weight, eps, shared, shared_scale
+    )
+    return residual_out, next_input, None
 
-    allreduce_norm.residual_norm = _residual_norm
+
+class AscendErgoDecoderLayer(ergo_model.ErgoDecoderLayer):
+    attention_cls = AscendErgoAttention
+    moe_cls = AscendErgoMoE
+    residual_norm = staticmethod(_residual_norm)
+    allreduce_residual_norm = staticmethod(_allreduce_residual_norm)
+
+
+class AscendErgoModel(ergo_model.ErgoModel):
+    decoder_layer_cls = AscendErgoDecoderLayer
 
 
 class AscendErgoForCausalLM(ergo_model.ErgoForCausalLM):
+    model_cls = AscendErgoModel
     # Each expert's projected rows are normalized before the router-weighted combine.
     requires_per_route_post_gemm2 = True
     dynamic_mx_quant_scale_alg = DynamicMXQuantScaleAlg.CEIL
