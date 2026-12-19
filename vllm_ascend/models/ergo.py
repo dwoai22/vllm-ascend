@@ -66,7 +66,14 @@ def _residual_norm(
     eps: float,
     shared: torch.Tensor | None = None,
     shared_scale: torch.Tensor | None = None,
+    *,
+    reduce_results: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    if reduce_results:
+        if shared is None:
+            branch = tensor_model_parallel_all_reduce(branch)
+        else:
+            branch, shared = tensor_model_parallel_all_reduce(torch.cat((branch, shared))).chunk(2)
     hidden_shape = (branch.size(-1),)
     if shared is not None:
         shared = F.rms_norm(shared.float(), hidden_shape, shared_scale, eps).to(branch.dtype)
@@ -77,29 +84,9 @@ def _residual_norm(
     return residual, next_input
 
 
-def _allreduce_residual_norm(
-    branch: torch.Tensor,
-    residual: torch.Tensor,
-    post_weight: torch.Tensor,
-    branch_coef: torch.Tensor,
-    residual_coef: torch.Tensor,
-    next_weight: torch.Tensor,
-    eps: float,
-    shared: torch.Tensor | None = None,
-    shared_scale: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    if shared is None:
-        branch = tensor_model_parallel_all_reduce(branch)
-    else:
-        branch, shared = tensor_model_parallel_all_reduce(torch.cat((branch, shared))).chunk(2)
-    return _residual_norm(
-        branch, residual, post_weight, branch_coef, residual_coef, next_weight, eps, shared, shared_scale
-    )
-
-
-class AscendErgoDecoderLayer(ergo_model.ErgoDecoderLayer):
+class AscendErgoDecoderLayer(torch.nn.Module):
     def __init__(self, vllm_config: VllmConfig, layer_id: int, prefix: str) -> None:
-        torch.nn.Module.__init__(self)
+        super().__init__()
         config: ErgoConfig = vllm_config.model_config.hf_config
         hidden_size = config.hidden_size
         eps = config.rms_norm_eps
@@ -115,8 +102,6 @@ class AscendErgoDecoderLayer(ergo_model.ErgoDecoderLayer):
         self.post_attention_norm = RMSNorm(hidden_size, eps, dtype=torch.float32)
         self.post_attention_residual = ErgoResidual(hidden_size)
         self.ffn_norm = RMSNorm(hidden_size, eps, dtype=torch.float32)
-        if not config.num_experts:
-            raise NotImplementedError("Dense Ergo models are not supported yet")
         if config.is_moe_layer(layer_id):
             self.feed_forward = AscendErgoMoE(vllm_config, config, prefix=f"{prefix}.feed_forward")
         else:
@@ -133,7 +118,7 @@ class AscendErgoDecoderLayer(ergo_model.ErgoDecoderLayer):
         sequence_parallel: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         attention_output = self.attention(positions, attention_input, sequence_parallel)
-        residual, ffn_input = _allreduce_residual_norm(
+        residual, ffn_input = _residual_norm(
             attention_output,
             residual,
             self.post_attention_norm.weight,
@@ -141,6 +126,7 @@ class AscendErgoDecoderLayer(ergo_model.ErgoDecoderLayer):
             self.post_attention_residual.residual_coefficient,
             self.ffn_norm.weight,
             self.post_attention_norm.variance_epsilon,
+            reduce_results=True,
         )
         shared = shared_scale = None
         if isinstance(self.feed_forward, ErgoMoE):
@@ -150,8 +136,7 @@ class AscendErgoDecoderLayer(ergo_model.ErgoDecoderLayer):
         else:
             ffn_output = self.feed_forward(ffn_input, sequence_parallel)
             partial_outputs = True
-        norm = _allreduce_residual_norm if partial_outputs else _residual_norm
-        return norm(
+        return _residual_norm(
             ffn_output,
             residual,
             self.post_ffn_norm.weight,
@@ -161,6 +146,7 @@ class AscendErgoDecoderLayer(ergo_model.ErgoDecoderLayer):
             self.post_ffn_norm.variance_epsilon,
             shared=shared,
             shared_scale=shared_scale,
+            reduce_results=partial_outputs,
         )
 
 
@@ -170,13 +156,14 @@ class AscendErgoModel(ergo_model.ErgoModel):
         if vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe":
             raise NotImplementedError("Ascend Ergo requires staged MoE execution.")
         config: ErgoConfig = vllm_config.model_config.hf_config
+        if not config.num_experts:
+            raise NotImplementedError("Dense Ergo models are not supported yet")
         self.config = config
         self.dtype = vllm_config.model_config.dtype
         self.start_layer = 0
         self.end_layer = config.num_hidden_layers
         self.sequence_parallel = False
         self.sp_min_tokens = 1
-        self.allreduce_workspace = None
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size,
             config.hidden_size,

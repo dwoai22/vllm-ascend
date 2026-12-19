@@ -59,7 +59,6 @@ def test_ergo_registration_and_decoder(monkeypatch):
     monkeypatch.setattr(ergo, "RMSNorm", make_norm)
     for name in ("VocabParallelEmbedding", "ParallelLMHead", "LogitsProcessor"):
         monkeypatch.setattr(ergo, name, lambda *args, **kwargs: torch.nn.Identity())
-    monkeypatch.setattr(upstream, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(ErgoAttention, "__init__", init_attention)
     monkeypatch.setattr(ergo.AscendErgoAttention, "forward", lambda self, positions, x, sequence_parallel: x)
     monkeypatch.setattr(ErgoMoE, "__init__", init_moe)
@@ -150,11 +149,13 @@ def test_ergo_allreduce_residual_norm(monkeypatch):
     pytest.importorskip("vllm.models.ergo")
     from vllm_ascend.models import ergo
 
-    monkeypatch.setattr(ergo, "tensor_model_parallel_all_reduce", lambda x: x)
+    monkeypatch.setattr(ergo, "tensor_model_parallel_all_reduce", lambda x: 2 * x)
     branch = torch.arange(8, dtype=torch.bfloat16).reshape(2, 4)
     residual = torch.ones(2, 4, dtype=torch.float32)
     weight = torch.ones(4)
     args = (branch, residual, weight, weight, weight, weight, 1e-5)
-    kwargs = dict(shared=torch.ones_like(branch), shared_scale=weight)
-    expected = ergo._residual_norm(*args, **kwargs)
-    torch.testing.assert_close(ergo._allreduce_residual_norm(*args, **kwargs), expected)
+    shared = torch.ones_like(branch)
+    expected = ergo._residual_norm(2 * branch, *args[1:], shared=2 * shared, shared_scale=weight)
+    torch.testing.assert_close(
+        ergo._residual_norm(*args, shared=shared, shared_scale=weight, reduce_results=True), expected
+    )
