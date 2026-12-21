@@ -304,8 +304,9 @@ def test_mistral_device_operator_dispatch(monkeypatch, method, module, wrapper, 
         # The indexer accepts 32 or 64 lanes independently for each RoPE table.
         args = (query, weights, log_positions, weight, bias, table[..., :32], table)
     for adaptor in (device_op.BaseDeviceAdaptor, device_op.Ascend310PDeviceAdaptor):
-        with pytest.raises(NotImplementedError, match="requires an Ascend 950"):
+        with pytest.raises(NotImplementedError) as exc_info:
             getattr(adaptor, method)(*args, **kwargs)
+        assert str(exc_info.value) == "ONLY Ascend 950 (A5) is currently supported for Mistral Large 4."
 
     fused = object()
     kernel = Mock(side_effect=[fused, RuntimeError("kernel failed")])

@@ -90,7 +90,8 @@ class BaseDeviceAdaptor:
         use_rope: bool,
         decode_only: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        raise NotImplementedError("Mistral Large 4 MLA query requires an Ascend 950 (A5) device.")
+        # FIXME: Implement Mistral Large 4 support for other Ascend devices.
+        raise NotImplementedError("ONLY Ascend 950 (A5) is currently supported for Mistral Large 4.")
 
     @staticmethod
     def mistral_mla_key_rope(
@@ -102,7 +103,8 @@ class BaseDeviceAdaptor:
         cache_dtype: torch.dtype | int,
         full_decode: bool,
     ) -> torch.Tensor:
-        raise NotImplementedError("Mistral Large 4 MLA key RoPE requires an Ascend 950 (A5) device.")
+        # FIXME: Implement Mistral Large 4 support for other Ascend devices.
+        raise NotImplementedError("ONLY Ascend 950 (A5) is currently supported for Mistral Large 4.")
 
     @staticmethod
     def mistral_indexer_query(
@@ -117,7 +119,8 @@ class BaseDeviceAdaptor:
         rope_dim: int,
         allow_fusion: bool,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        raise NotImplementedError("Mistral Large 4 indexer query requires an Ascend 950 (A5) device.")
+        # FIXME: Implement Mistral Large 4 support for other Ascend devices.
+        raise NotImplementedError("ONLY Ascend 950 (A5) is currently supported for Mistral Large 4.")
 
     @staticmethod
     def get_indexer_metadata_op():
