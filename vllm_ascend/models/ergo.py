@@ -178,7 +178,6 @@ class AscendErgoModel(ergo_model.ErgoModel):
 class AscendErgoForCausalLM(ergo_model.ErgoForCausalLM):
     # Each expert's projected rows are normalized before the router-weighted combine.
     requires_per_route_post_gemm2 = True
-    dynamic_mx_quant_scale_alg = DynamicMXQuantScaleAlg.CEIL
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         if not isinstance(vllm_config.quant_config, AscendModelOptMxFp8Config):
@@ -188,6 +187,7 @@ class AscendErgoForCausalLM(ergo_model.ErgoForCausalLM):
             raise ValueError("Use --enable-expert-parallel for multi-rank Ascend Ergo.")
         if parallel.enable_eplb:
             raise NotImplementedError("Ascend Ergo currently requires fixed expert placement.")
+        vllm_config.model_config.dynamic_mx_quant_scale_alg = DynamicMXQuantScaleAlg.CEIL  # type: ignore[attr-defined]
         torch.nn.Module.__init__(self)
         config: ErgoConfig = vllm_config.model_config.hf_config
         self.config = config

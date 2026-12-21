@@ -47,6 +47,7 @@ def test_ergo_registration_and_decoder(monkeypatch):
         self.fuse_kv_insert = True
 
     def init_moe(self, vllm_config, config, prefix):
+        assert vllm_config.model_config.dynamic_mx_quant_scale_alg == ergo.DynamicMXQuantScaleAlg.CEIL
         torch.nn.Module.__init__(self)
         self.eps = config.rms_norm_eps
         self.experts = torch.nn.Module()
