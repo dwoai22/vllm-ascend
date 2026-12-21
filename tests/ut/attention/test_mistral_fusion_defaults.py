@@ -295,7 +295,7 @@ def test_mistral_device_operator_dispatch(monkeypatch, method, module, wrapper, 
     query = torch.ones(tokens, heads, 128, dtype=torch.bfloat16)
     table = torch.ones(tokens, 1, 1, 64, dtype=query.dtype)
     ssmax = (torch.zeros(tokens), torch.ones(heads), torch.full((heads,), 2.0))
-    args: tuple[object, ...]
+    args: tuple[torch.Tensor | device_op.SSMaxInputs, ...]
     if module == "mla_q":
         args = (query, table, table, ssmax)
     elif module == "mla_k_rope":
