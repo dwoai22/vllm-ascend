@@ -328,12 +328,9 @@ class AscendMistralMLAAttention(MistralMLAAttention):
         decode_only: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Prepare the query lanes before SFA absorbs the content lane."""
-        use_rope = self.spec.use_rope
         q = projected_query.view(-1, self.num_local_heads, self.qk_head_dim)
-        ssmax = self.ssmax
-        log_positions = weight = bias = None
-        if ssmax is not None:
-            weight, bias = ssmax.s, ssmax.b
+        ssmax_inputs = None
+        if self.ssmax is not None:
             log_positions = self._query_log_positions
             if log_positions is None:
                 raise RuntimeError("Mistral Large 4 SFA query is missing log positions for SSMax.")
@@ -345,17 +342,16 @@ class AscendMistralMLAAttention(MistralMLAAttention):
                 )
             if log_positions.shape[0] != q.shape[0]:
                 log_positions = log_positions[: q.shape[0]]
+            ssmax_inputs = (log_positions, self.ssmax.s, self.ssmax.b)
 
         return DeviceOperator.mistral_mla_query(
             q,
-            log_positions,
-            weight,
-            bias,
             cos,
             sin,
+            ssmax_inputs,
             qk_nope_head_dim=self.qk_nope_head_dim,
             qk_rope_head_dim=self.qk_rope_head_dim,
-            use_rope=use_rope,
+            use_rope=self.spec.use_rope,
             decode_only=decode_only,
         )
 
@@ -524,15 +520,16 @@ class AscendMistralIndexerBackend(AscendSFAIndexerBackend):
         weights: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         q = self.wq_b(self.q_input_norm(hidden_states))[0].view(-1, self.n_head, self.head_dim)
-        log_positions = self._step_log_positions(q.shape[0]) if self.ssmax is not None else None
+        ssmax_inputs = None
+        if self.ssmax is not None:
+            ssmax_inputs = (self._step_log_positions(q.shape[0]), self.ssmax.s, self.ssmax.b)
+
         return DeviceOperator.mistral_indexer_query(
             q,
             weights,
-            log_positions,
-            self.ssmax.s if self.ssmax is not None else None,
-            self.ssmax.b if self.ssmax is not None else None,
             cos,
             sin,
+            ssmax_inputs,
             rope_dim=self.qk_rope_head_dim,
             allow_fusion=self._enable_indexer_query_fusion,
         )

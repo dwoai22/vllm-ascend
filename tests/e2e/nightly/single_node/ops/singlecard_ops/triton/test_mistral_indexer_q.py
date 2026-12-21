@@ -71,7 +71,9 @@ def test_indexer_native_preserves_strided_weights():
     weights = torch.randn(3, 33, dtype=torch.bfloat16, device="npu")[:, :32]
     args = (query, weights, logs, slope, bias, cos, sin)
     before = tuple(x.clone() for x in args)
-    actual, actual_weights = DeviceOperator.mistral_indexer_query(*args, rope_dim=64, allow_fusion=True)
+    actual, actual_weights = DeviceOperator.mistral_indexer_query(
+        query, weights, cos, sin, (logs, slope, bias), rope_dim=64, allow_fusion=True
+    )
     assert_bf16_accuracy(actual, indexer_reference(query, logs, slope, bias, cos, sin))
     assert actual_weights is weights
     torch.testing.assert_close(args, before, rtol=0, atol=0)
