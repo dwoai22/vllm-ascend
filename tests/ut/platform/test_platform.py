@@ -38,6 +38,7 @@ from vllm_ascend.platform import (
     _validate_adaptive_verification_config,
     _validate_deepseek_v4_tp_config,
     _validate_draft_decode_context_parallel_config,
+    _validate_draft_early_exit_config,
     _validate_eplb_config,
     _validate_initial_dcp_kv_interleave,
     _validate_parallel_config,
@@ -419,6 +420,13 @@ def test_speculative_watermarking_preserves_other_configs(draft_method, watermar
     spec = SimpleNamespace(draft_sample_method=draft_method, prefill_context_kv_only=kv_only) if draft_method else None
     config = SimpleNamespace(speculative_config=spec, watermark_config=object() if watermark else None)
     _validate_speculative_watermarking(config)
+
+
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Draft early exit was introduced in vLLM #63030")
+def test_validate_draft_early_exit_rejects_enabled():
+    config = SimpleNamespace(speculative_config=SimpleNamespace(draft_early_exit=True))
+    with pytest.raises(ValueError, match="draft_early_exit"):
+        _validate_draft_early_exit_config(config)
 
 
 @pytest.mark.parametrize("pcp_size,dcp_size", [(2, 1), (1, 2)])
@@ -1732,7 +1740,7 @@ class TestNPUPlatform(TestBase):
             patch("vllm.distributed.get_tensor_model_parallel_world_size", return_value=4),
             patch("vllm.distributed.get_dp_group", return_value=MagicMock(world_size=1)),
             patch("vllm_ascend.ascend_forward_context.select_moe_comm_method", return_value=MoECommType.FUSED_MC2),
-            patch("vllm_ascend.ascend_forward_context.use_cann_megamoe", return_value=True),
+            patch("vllm_ascend.ascend_forward_context.should_run_megamoe_for_batch", return_value=True),
             patch("vllm_ascend.ascend_forward_context._is_decode_only_node", return_value=False),
             patch("vllm_ascend.ascend_forward_context.get_mc2_mask", return_value=None),
             patch("vllm_ascend.ops.fused_moe.moe_comm_method.get_moe_comm_method", return_value=dummy_comm_method),
@@ -1800,6 +1808,7 @@ class TestNPUPlatform(TestBase):
             patch(
                 "vllm_ascend.ascend_forward_context.get_ascend_config", return_value=SimpleNamespace(enable_fused_mc2=1)
             ),
+            patch("vllm_ascend.ascend_forward_context.get_ascend_device_type", return_value=AscendDeviceType.A5),
             patch(
                 "vllm_ascend.ascend_forward_context.get_current_hardware_profile",
                 return_value=SimpleNamespace(
