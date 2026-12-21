@@ -988,7 +988,10 @@ class TestAscendSFAMetadataBuilder(TestBase):
 
 @pytest.mark.parametrize("batch_invariant, expected_fused_tokens", [(False, [2]), (True, [2, 65536])])
 def test_sfa_q_projection_across_packed_token_limit(batch_invariant, expected_fused_tokens):
-    impl = SimpleNamespace(
+    class Projection(SimpleNamespace):
+        _absorb_query = AscendSFAImpl._absorb_query
+
+    impl = Projection(
         q_proj=lambda x: (x,),
         local_num_heads=2,
         qk_head_dim=4,

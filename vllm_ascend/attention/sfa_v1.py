@@ -1584,7 +1584,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             and (q_nope.shape[0] < TRANSPOSE_BMM_MAX_SUPPORTED_DIM or envs_vllm.VLLM_BATCH_INVARIANT)
         ):
             if q_nope.shape[0] == 0:
-                return q_nope.new_empty(0, self.local_num_heads, self.W_UK_T.shape[-1]), q_pe
+                return q_nope.new_empty(0, self.local_num_heads, self.W_UK_T.shape[-1])
             # Convert from (B, N, P) to (N, B, P) and multiply
             # (N, B, P) x (N, P, L) -> (B, N, L)
             ql_nope = torch_npu.npu_transpose_batchmatmul(
