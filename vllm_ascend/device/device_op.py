@@ -55,18 +55,17 @@ else:
     triton_q_rms = None  # type: ignore
 
 
-def _mistral_ssmax(
-    q: torch.Tensor,
-    log_positions: torch.Tensor,
-    weight: torch.Tensor,
-    bias: torch.Tensor,
-    out_head_dim: int | None = None,
-) -> torch.Tensor:
+# Per-step log positions and per-head SSMax slope and bias.
+SSMaxInputs = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+
+
+def _mistral_ssmax(query: torch.Tensor, ssmax: SSMaxInputs) -> torch.Tensor:
     """Match upstream SSMaxScaling.forward, including rounding in the query dtype."""
-    if out_head_dim is not None:
-        q = F.pad(q, (0, out_head_dim - q.shape[-1]))
-    scale = log_positions.to(q.dtype)[:, None, None] * weight.to(q.dtype)[:, None] + bias.to(q.dtype)[:, None]
-    return q * scale
+    log_positions, weight, bias = ssmax
+    scale = (
+        log_positions.to(query.dtype)[:, None, None] * weight.to(query.dtype)[:, None] + bias.to(query.dtype)[:, None]
+    )
+    return query * scale
 
 
 class BaseDeviceAdaptor:
@@ -79,11 +78,9 @@ class BaseDeviceAdaptor:
     @staticmethod
     def mistral_mla_query(
         query: torch.Tensor,
-        log_positions: torch.Tensor | None,
-        weight: torch.Tensor | None,
-        bias: torch.Tensor | None,
         cos: torch.Tensor | None,
         sin: torch.Tensor | None,
+        ssmax: SSMaxInputs | None,
         *,
         qk_nope_head_dim: int,
         qk_rope_head_dim: int,
@@ -110,11 +107,9 @@ class BaseDeviceAdaptor:
     def mistral_indexer_query(
         query: torch.Tensor,
         weights: torch.Tensor | None,
-        log_positions: torch.Tensor | None,
-        scale_weight: torch.Tensor | None,
-        scale_bias: torch.Tensor | None,
         cos: torch.Tensor,
         sin: torch.Tensor,
+        ssmax: SSMaxInputs | None,
         *,
         rope_dim: int,
         allow_fusion: bool,
@@ -1250,11 +1245,9 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     @staticmethod
     def mistral_mla_query(
         query: torch.Tensor,
-        log_positions: torch.Tensor | None,
-        weight: torch.Tensor | None,
-        bias: torch.Tensor | None,
         cos: torch.Tensor | None,
         sin: torch.Tensor | None,
+        ssmax: SSMaxInputs | None,
         *,
         qk_nope_head_dim: int,
         qk_rope_head_dim: int,
@@ -1266,7 +1259,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         if (
             decode_only
             and use_rope
-            and weight is not None
+            and ssmax is not None
             and cos is not None
             and sin is not None
             and qk_nope_head_dim == qk_rope_head_dim == 64
@@ -1280,34 +1273,28 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         ):
             from vllm_ascend.ops.triton.mistral.mla_q import ssmax_split_rope
 
-            assert log_positions is not None and bias is not None
-            return ssmax_split_rope(query, log_positions, weight, bias, cos, sin)
+            return ssmax_split_rope(query, *ssmax, cos, sin)
         # TODO: Generalize the fused query kernel beyond the 64 + 64 NoPE/RoPE split.
         # Fall back for prefill, mixed or empty batches, disabled RoPE or SSMax, or other splits.
         # Fusion requires contiguous BF16 Q with 1 to 16 tokens and 1 to 64 local heads, plus both
         # BF16 RoPE tables with one 64-wide row per token and unit last stride.
         else:
-            native_q = query
-            # RoPE precedes SSMax to preserve the upstream intermediate rounding.
-            if use_rope and cos is not None and sin is not None:
+            rotated = False
+            # Rotate or pad before SSMax to preserve the upstream intermediate rounding.
+            if not use_rope:
+                query = F.pad(query, (0, qk_rope_head_dim))
+            elif cos is not None and sin is not None:
                 from vllm_ascend.ops.rotary_embedding import apply_mla_rope
 
-                rope = native_q[..., qk_nope_head_dim:]
-                native_q[..., qk_nope_head_dim:] = apply_mla_rope(rope, cos, sin)
-            if weight is not None:
-                assert log_positions is not None and bias is not None
-                if use_rope:
-                    native_q = _mistral_ssmax(native_q, log_positions, weight, bias)
-                else:
-                    native_q = _mistral_ssmax(
-                        native_q, log_positions, weight, bias, out_head_dim=qk_nope_head_dim + qk_rope_head_dim
-                    )
-            elif not use_rope:
-                native_q = F.pad(native_q, (0, qk_rope_head_dim))
-            q_nope, q_pe = native_q.split([qk_nope_head_dim, qk_rope_head_dim], dim=-1)
-            if use_rope and cos is not None and sin is not None:
-                q_pe = q_pe.contiguous()
-            return q_nope, q_pe
+                rope = query[..., qk_nope_head_dim:]
+                query[..., qk_nope_head_dim:] = apply_mla_rope(rope, cos, sin)
+                rotated = True
+
+            if ssmax is not None:
+                query = _mistral_ssmax(query, ssmax)
+
+            q_nope, q_pe = query.split([qk_nope_head_dim, qk_rope_head_dim], dim=-1)
+            return q_nope, q_pe.contiguous() if rotated else q_pe
 
     @staticmethod
     def mistral_mla_key_rope(
@@ -1347,11 +1334,9 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     def mistral_indexer_query(
         query: torch.Tensor,
         weights: torch.Tensor | None,
-        log_positions: torch.Tensor | None,
-        scale_weight: torch.Tensor | None,
-        scale_bias: torch.Tensor | None,
         cos: torch.Tensor,
         sin: torch.Tensor,
+        ssmax: SSMaxInputs | None,
         *,
         rope_dim: int,
         allow_fusion: bool,
@@ -1362,7 +1347,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         if (
             allow_fusion
             and weights is not None
-            and scale_weight is not None
+            and ssmax is not None
             and tokens > 0
             and (heads, head_dim) == (32, 128)
             and query.is_contiguous()
@@ -1376,8 +1361,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         ):
             from vllm_ascend.ops.triton.mistral.indexer_q import fused_indexer_query
 
-            assert log_positions is not None and scale_bias is not None
-            return fused_indexer_query(query, weights, log_positions, scale_weight, scale_bias, cos, sin)
+            return fused_indexer_query(query, weights, *ssmax, cos, sin)
         # TODO: Adapt head tiling and score weight packing to other indexer head counts.
         # Query-only calls fall back. Fusion requires sparse C8, an FP8 E4M3 cache,
         # 64-wide RoPE, unfused SSMax, PCP = DCP = 1 and a nonempty batch.
@@ -1388,9 +1372,8 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             from vllm_ascend.ops.rotary_embedding import apply_indexer_rope
 
             # The indexer scales before RoPE and keeps its interleaved layout.
-            if scale_weight is not None:
-                assert log_positions is not None and scale_bias is not None
-                query = _mistral_ssmax(query, log_positions, scale_weight, scale_bias)
+            if ssmax is not None:
+                query = _mistral_ssmax(query, ssmax)
             return apply_indexer_rope(query, cos, sin, rope_dim, is_neox_style=False), weights
 
     @staticmethod

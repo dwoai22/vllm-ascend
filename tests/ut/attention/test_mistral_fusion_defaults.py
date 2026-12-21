@@ -198,14 +198,15 @@ def test_indexer_preserves_native_order_and_weights(monkeypatch, kind):
         cos = cos[..., :16]
 
     log_positions = torch.arange(tokens, dtype=torch.float32)
-    args = (query, weights, log_positions, torch.ones(heads), torch.full((heads,), 2.0), cos, sin)
+    ssmax = (log_positions, torch.ones(heads), torch.full((heads,), 2.0))
+    args = (query, weights, cos, sin, *ssmax)
     before = tuple(x.clone() for x in args)
     kernel = Mock(side_effect=AssertionError("unexpected indexer fusion"))
     monkeypatch.setattr(indexer_q, "fused_indexer_query", kernel)
     monkeypatch.setattr(rotary_embedding, "HAS_TRITON", True)
     monkeypatch.setattr(rotary_embedding, "rope_forward_triton_siso", lambda q, *a, **kw: q + 1, raising=False)
     actual, actual_weights = device_op.A5DeviceAdaptor.mistral_indexer_query(
-        *args, rope_dim=64, allow_fusion=kind != "disabled"
+        query, weights, cos, sin, ssmax, rope_dim=64, allow_fusion=kind != "disabled"
     )
     torch.testing.assert_close(actual, query * (log_positions.to(query.dtype)[:, None, None] + 2) + 1)
     assert actual_weights is weights
@@ -231,10 +232,11 @@ def test_mla_query_native_dispatch(monkeypatch, kind):
 
     monkeypatch.setattr(mla_q, "ssmax_split_rope", Mock(side_effect=AssertionError("unexpected MLA query fusion")))
     monkeypatch.setattr(device_op.torch_npu, "npu_interleave_rope", lambda x, c, s: x + 2, raising=False)
-    args = (torch.ones(tokens), torch.ones(heads), torch.ones(heads), cos, sin)
+    ssmax = (torch.ones(tokens), torch.ones(heads), torch.ones(heads))
+    args = (cos, sin, *ssmax)
     before = tuple(x.clone() if x is not None else None for x in args)
     content, rope = device_op.A5DeviceAdaptor.mistral_mla_query(
-        query, *args, qk_nope_head_dim=64, qk_rope_head_dim=64, use_rope=True, decode_only=True
+        query, cos, sin, ssmax, qk_nope_head_dim=64, qk_rope_head_dim=64, use_rope=True, decode_only=True
     )
     torch.testing.assert_close(content, torch.full_like(content, 2))
     torch.testing.assert_close(rope, torch.full_like(rope, 2 if cos is None or sin is None else 6))
@@ -292,17 +294,16 @@ def test_mistral_device_operator_dispatch(monkeypatch, method, module, wrapper, 
     heads = 64 if module == "mla_q" else 32
     query = torch.ones(tokens, heads, 128, dtype=torch.bfloat16)
     table = torch.ones(tokens, 1, 1, 64, dtype=query.dtype)
-    log_positions = torch.zeros(tokens)
-    weight = torch.ones(heads)
-    bias = torch.ones(heads)
+    ssmax = (torch.zeros(tokens), torch.ones(heads), torch.full((heads,), 2.0))
+    args: tuple[object, ...]
     if module == "mla_q":
-        args = (query, log_positions, weight, bias, table, table)
+        args = (query, table, table, ssmax)
     elif module == "mla_k_rope":
         args = (torch.ones(tokens, 1, 1, 576, dtype=query.dtype), table, table)
     else:
         weights = torch.ones(tokens, 160, dtype=query.dtype)[:, :32]
         # The indexer accepts 32 or 64 lanes independently for each RoPE table.
-        args = (query, weights, log_positions, weight, bias, table[..., :32], table)
+        args = (query, weights, table[..., :32], table, ssmax)
     for adaptor in (device_op.BaseDeviceAdaptor, device_op.Ascend310PDeviceAdaptor):
         with pytest.raises(NotImplementedError) as exc_info:
             getattr(adaptor, method)(*args, **kwargs)
@@ -313,5 +314,7 @@ def test_mistral_device_operator_dispatch(monkeypatch, method, module, wrapper, 
     monkeypatch.setitem(sys.modules, f"vllm_ascend.ops.triton.mistral.{module}", SimpleNamespace(**{wrapper: kernel}))
     execute = getattr(device_op.A5DeviceAdaptor, method)
     assert execute(*args, **kwargs) is fused
+    if module == "indexer_q":
+        torch.testing.assert_close(kernel.call_args.args[2:5], ssmax, rtol=0, atol=0)
     with pytest.raises(RuntimeError, match="kernel failed"):
         execute(*args, **kwargs)

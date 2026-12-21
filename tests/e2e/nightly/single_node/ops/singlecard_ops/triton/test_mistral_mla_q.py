@@ -58,11 +58,9 @@ def test_mla_query_matches_upstream_ssmax(tokens):
     expected_nope, expected_query_pe = scaling(expected_query, log_positions).split(64, dim=-1)
     actual_query = DeviceOperator.mistral_mla_query(
         query,
-        log_positions,
-        scaling.s,
-        scaling.b,
         cos,
         sin,
+        (log_positions, scaling.s, scaling.b),
         qk_nope_head_dim=64,
         qk_rope_head_dim=64,
         use_rope=True,
