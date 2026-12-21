@@ -472,7 +472,7 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
                 topk_weights=topk_weights,
                 expanded_row_idx=expanded_row_idx,
                 restore_shape=restore_shape,
-                topk_ids=topk_ids,
+                topk_ids=topk_ids if post_gemm2_hook is not None else None,
                 post_gemm2_hook=post_gemm2_hook,
             ),
         )
