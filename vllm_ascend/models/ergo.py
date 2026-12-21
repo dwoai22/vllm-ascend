@@ -44,16 +44,14 @@ class AscendErgoAttention(ErgoAttention):
 
 
 class AscendErgoMoE(ErgoMoE):
-    def __init__(self, vllm_config: VllmConfig, config: ErgoConfig, prefix: str) -> None:
-        super().__init__(vllm_config, config, prefix)
-        self.experts.routed_experts.expert_output_norm_eps = self.eps
-
     def process_weights_after_loading(self) -> None:
-        method = self.experts.routed_experts.quant_method
+        routed_experts = self.experts.routed_experts
+        method = routed_experts.quant_method
         if not isinstance(method, AscendFusedMoEMethod) or not isinstance(
             method.quant_method, AscendW8A8MXFP8DynamicFusedMoEMethod
         ):
             raise RuntimeError("Ergo requires the Ascend MXFP8 MoE backend for per-expert output normalization.")
+        routed_experts.post_gemm2_hook = self._finalize_routes
 
 
 def _residual_norm(
