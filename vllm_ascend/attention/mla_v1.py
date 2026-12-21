@@ -76,7 +76,7 @@ from vllm_ascend.attention.utils import (
     wait_for_kv_layer_from_connector,
 )
 from vllm_ascend.compilation.updatable_graph import get_capture_resource, register_task
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, SlidingWindowMLASpec
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -192,6 +192,8 @@ class AscendMLAAttention(MLAAttention):
         spec = self._get_ascend_cache_layout(vllm_config, config.spec, is_draft)
         manager_config = config.manager_config
         if isinstance(spec, AscendMLAAttentionSpec):
+            if isinstance(manager_config.params, SlidingWindowManager.Params) and manager_config.params.bounded_replay:
+                raise NotImplementedError("Ascend MLA full-context caches do not support bounded replay.")
             spec = replace(
                 spec,
                 is_draft=is_draft,
@@ -216,11 +218,6 @@ class AscendMLAAttention(MLAAttention):
             assert isinstance(spec, MLAAttentionSpec)
             return self._get_hisparse_kv_cache_spec(spec, hisparse_cache)
         values = {field.name: getattr(spec, field.name) for field in fields(spec) if field.init}
-        if isinstance(spec, SlidingWindowMLASpec):
-            if getattr(spec, "bounded_replay", False):
-                raise NotImplementedError("Ascend MLA full-context caches do not support bounded replay.")
-            allowed = {field.name for field in fields(AscendMLAAttentionSpec) if field.init}
-            values = {name: value for name, value in values.items() if name in allowed}
         model_type = getattr(vllm_config.model_config.hf_text_config, "model_type", None)
         query_heads = self.num_heads
         if model_type == "kimi_linear":
