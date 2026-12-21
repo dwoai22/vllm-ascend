@@ -13,6 +13,7 @@ from vllm_ascend.models import register_model
 
 def test_ergo_registration_and_decoder(monkeypatch):
     pytest.importorskip("vllm.models.ergo")
+    from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig, RoutingMethodType
     from vllm.models.ergo.nvidia import model as upstream
     from vllm.models.ergo.nvidia.attention import ErgoAttention
     from vllm.models.ergo.nvidia.moe import ErgoMLP, ErgoMoE
@@ -46,23 +47,42 @@ def test_ergo_registration_and_decoder(monkeypatch):
         self.attn = SimpleNamespace(kv_cache_update_bypass=True)
         self.fuse_kv_insert = True
 
-    def init_moe(self, vllm_config, config, prefix):
+    def make_moe(**kwargs):
         assert vllm_config.model_config.dynamic_mx_quant_scale_alg == ergo.DynamicMXQuantScaleAlg.CEIL
-        torch.nn.Module.__init__(self)
-        self.eps = config.rms_norm_eps
-        self.experts = torch.nn.Module()
-        self.experts.routed_experts = torch.nn.Module()
-        self.shared_expert_output_norm = SimpleNamespace(scale=torch.ones(config.hidden_size))
-        self.n_logical_experts = self.n_physical_experts = self.n_local_physical_experts = config.num_experts
-        self.n_redundant_experts = 0
-        self.partial_outputs = False
+        assert kwargs["moe_config_cls"] is ergo.AscendErgoMoEConfig
+        experts = torch.nn.Module()
+        routed = experts.routed_experts = torch.nn.Module()
+        routed.local_num_experts = kwargs["num_experts"]
+        routed.expert_map = None
+        routed.moe_config = kwargs["moe_config_cls"](
+            num_experts=kwargs["num_experts"],
+            experts_per_token=kwargs["top_k"],
+            hidden_dim=kwargs["hidden_size"],
+            intermediate_size=kwargs["intermediate_size"],
+            num_local_experts=kwargs["num_experts"],
+            num_logical_experts=kwargs["num_experts"],
+            activation=ergo.MoEActivation.from_str(kwargs["activation"]),
+            device="npu",
+            routing_method=RoutingMethodType.TopK,
+            moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+            in_dtype=torch.bfloat16,
+        )
+        assert routed.moe_config.w13_num_shards == 1
+        return experts
 
     monkeypatch.setattr(ergo, "RMSNorm", make_norm)
-    for name in ("VocabParallelEmbedding", "ParallelLMHead", "LogitsProcessor"):
+    for name in ("VocabParallelEmbedding", "ParallelLMHead", "LogitsProcessor", "GateLinear", "ErgoSharedExpert"):
         monkeypatch.setattr(ergo, name, lambda *args, **kwargs: torch.nn.Identity())
     monkeypatch.setattr(ErgoAttention, "__init__", init_attention)
     monkeypatch.setattr(ergo.AscendErgoAttention, "forward", lambda self, positions, x, sequence_parallel: x)
-    monkeypatch.setattr(ErgoMoE, "__init__", init_moe)
+    platform = SimpleNamespace(
+        device_type="npu", is_cuda_alike=lambda: False, is_xpu=lambda: False, is_cpu=lambda: False
+    )
+    monkeypatch.setattr(ergo, "current_platform", platform)
+    monkeypatch.setattr("vllm.model_executor.layers.fused_moe.config.current_platform", platform)
+    monkeypatch.setattr(ergo, "FusedMoEFactory", make_moe)
+    monkeypatch.setattr(ergo, "aux_stream", lambda: None)
+    monkeypatch.setattr(torch.cuda, "Event", lambda: None)
     monkeypatch.setattr(ErgoMoE, "forward", lambda self, x: (x, x))
     monkeypatch.setattr(ErgoMLP, "__init__", lambda self, *args, **kwargs: torch.nn.Module.__init__(self))
     monkeypatch.setattr(ErgoMLP, "forward", lambda self, x, sequence_parallel: x)
@@ -72,6 +92,11 @@ def test_ergo_registration_and_decoder(monkeypatch):
         vocab_size=8,
         num_hidden_layers=2,
         num_experts=2,
+        num_experts_per_tok=1,
+        moe_intermediate_size=8,
+        shared_intermediate_size=8,
+        moe_expert_output_rms_norm=True,
+        moe_routed_scaling_factor=1.0,
         rms_norm_eps=1e-5,
         is_moe_layer=lambda layer_id: layer_id == 1,
     )
@@ -81,7 +106,12 @@ def test_ergo_registration_and_decoder(monkeypatch):
             is_checkpoint_mxfp8_serialized=True, kv_cache_quant_algo=None, exclude_modules=[]
         ),
         parallel_config=SimpleNamespace(
-            world_size_across_dp=1, enable_expert_parallel=False, enable_eplb=False, tensor_parallel_size=1
+            world_size_across_dp=1,
+            enable_expert_parallel=False,
+            enable_eplb=False,
+            enable_elastic_ep=False,
+            use_sequence_parallel_moe=False,
+            tensor_parallel_size=1,
         ),
         kernel_config=SimpleNamespace(moe_backend="auto"),
         cache_config=None,
@@ -95,6 +125,8 @@ def test_ergo_registration_and_decoder(monkeypatch):
     assert isinstance(dense.feed_forward, ErgoMLP)
     assert isinstance(moe.feed_forward, ergo.AscendErgoMoE)
     assert model.moe_layers == [moe.feed_forward.experts]
+    with torch.no_grad():
+        moe.feed_forward.shared_expert_output_norm.scale.fill_(1)
     for layer in (dense, moe):
         for residual in (layer.post_attention_residual, layer.post_ffn_residual):
             residual.branch_coefficient.fill_(1)

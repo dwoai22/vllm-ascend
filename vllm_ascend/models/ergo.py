@@ -3,17 +3,30 @@
 
 import torch
 from torch.nn import functional as F
+from vllm import envs
 from vllm.config import VllmConfig
 from vllm.distributed import tensor_model_parallel_all_reduce
+from vllm.distributed.eplb.eplb_state import EplbState
+from vllm.model_executor.layers.fused_moe import FusedMoEFactory, MoERunner, RoutedScaleMode
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
+from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
+from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config
+from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
+from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+from vllm.model_executor.utils import set_weight_attrs
 from vllm.models.ergo.configs import ErgoConfig
 from vllm.models.ergo.nvidia import model as ergo_model
 from vllm.models.ergo.nvidia.attention import ErgoAttention
-from vllm.models.ergo.nvidia.moe import ErgoMLP, ErgoMoE, non_expert_linear_quant_config
-from vllm.models.ergo.nvidia.norm import ErgoResidual
+from vllm.models.ergo.nvidia.moe import ErgoMLP, ErgoMoE, ErgoSharedExpert, non_expert_linear_quant_config
+from vllm.models.ergo.nvidia.norm import ErgoNormScale, ErgoResidual
 from vllm.models.ergo.nvidia.specialized_decode import specialized_decode_config
+from vllm.platforms import current_platform
+from vllm.utils.torch_utils import aux_stream
 
 from vllm_ascend.quantization.configs.modelopt_mxfp8_config import AscendModelOptMxFp8Config
 from vllm_ascend.quantization.method_adapters import AscendFusedMoEMethod
@@ -43,7 +56,120 @@ class AscendErgoAttention(ErgoAttention):
         return output
 
 
+class AscendErgoMoEConfig(FusedMoEConfig):
+    def __post_init__(self):
+        try:
+            super().__post_init__()
+        except NotImplementedError as exc:
+            # The final upstream platform guard excludes Ascend's ReLU-squared
+            # experts. Remove this workaround when upstream supports them.
+            if (
+                current_platform.device_type != "npu"
+                or self.activation != MoEActivation.RELU2_NO_MUL
+                or str(exc) != "is_act_and_mul=False is supported only for CUDA, XPU, ROCm and CPU for now"
+            ):
+                raise
+
+
 class AscendErgoMoE(ErgoMoE):
+    def __init__(self, vllm_config: VllmConfig, config: ErgoConfig, prefix: str) -> None:
+        # Mirror upstream construction to pass the Ascend-specific MoE config.
+        torch.nn.Module.__init__(self)
+        hidden_size = config.hidden_size
+        num_experts = config.num_experts
+        assert config.moe_intermediate_size is not None
+        assert config.shared_intermediate_size is not None
+        if not config.moe_expert_output_rms_norm:
+            raise ValueError("Ergo requires moe_expert_output_rms_norm=true")
+        self.eps = config.rms_norm_eps
+        parallel_config = vllm_config.parallel_config
+        self.is_sequence_parallel = parallel_config.use_sequence_parallel_moe
+        enable_eplb = parallel_config.enable_eplb
+        if parallel_config.enable_elastic_ep:
+            raise NotImplementedError("Ergo does not support elastic EP yet.")
+        self.n_logical_experts = num_experts
+        self.n_redundant_experts = parallel_config.eplb_config.num_redundant_experts if enable_eplb else 0
+        self.n_physical_experts = num_experts + self.n_redundant_experts
+        self.top_k = config.num_experts_per_tok
+        self.routed_scaling_factor = config.moe_routed_scaling_factor or 1.0
+        is_prequant_experts = isinstance(vllm_config.quant_config, (Mxfp4Config, ModelOptMxFp8Config))
+
+        self.gate = GateLinear(
+            hidden_size,
+            num_experts,
+            out_dtype=torch.float32,
+            params_dtype=torch.bfloat16,
+            prefix=f"{prefix}.gate",
+        )
+        self.router_bias = torch.nn.Parameter(torch.empty(num_experts, dtype=torch.float32), requires_grad=False)
+        self.experts: MoERunner = FusedMoEFactory(
+            num_experts=num_experts,
+            top_k=self.top_k,
+            hidden_size=hidden_size,
+            intermediate_size=config.moe_intermediate_size,
+            renormalize=True,
+            quant_config=vllm_config.quant_config,
+            prefix=f"{prefix}.experts",
+            scoring_func="sigmoid",
+            e_score_correction_bias=self.router_bias,
+            routed_scaling_factor=self.routed_scaling_factor,
+            routed_scale_mode=RoutedScaleMode.ROUTER,
+            activation="relu2_no_mul",
+            is_sequence_parallel=self.is_sequence_parallel,
+            ckpt_names=("up_proj", "down_proj", None),
+            router_logits_dtype=torch.float32,
+            enable_eplb=enable_eplb,
+            num_redundant_experts=self.n_redundant_experts,
+            qat_activation_key=kMxfp8Dynamic if is_prequant_experts else None,
+            is_fused_checkpoint_transposed=not is_prequant_experts,
+            moe_config_cls=AscendErgoMoEConfig,
+        )
+        routed_experts = self.experts.routed_experts
+        moe_parallel = routed_experts.moe_config.moe_parallel_config
+        self.tp_experts = moe_parallel.tp_size > 1
+        if self.tp_experts:
+            if moe_parallel.dp_size > 1 or self.is_sequence_parallel:
+                raise NotImplementedError(
+                    "Ergo's TP-sharded experts need DP=1 without sequence parallelism; "
+                    "enable expert parallelism instead."
+                )
+            routed_experts.moe_config.skip_final_all_reduce = True
+        self.partial_outputs = (
+            moe_parallel.use_ep and not moe_parallel.use_all2all_kernels and not self.is_sequence_parallel
+        )
+        if self.partial_outputs:
+            routed_experts.moe_config.skip_final_all_reduce = True
+        self._tp_shared: torch.Tensor | None = None
+        self.n_local_physical_experts = routed_experts.local_num_experts
+        physical_to_logical = EplbState.build_initial_global_physical_to_logical_map(
+            num_experts, self.n_redundant_experts
+        )
+        expert_map = routed_experts.expert_map
+        local_physical = (
+            range(self.n_physical_experts)
+            if expert_map is None
+            else expert_map.argsort()[-self.n_local_physical_experts :].tolist()
+        )
+        local_logical = [physical_to_logical[p] for p in local_physical]
+        expert_output_norm_scale = torch.nn.Parameter(
+            torch.empty(self.n_local_physical_experts, hidden_size, dtype=torch.float32),
+            requires_grad=False,
+        )
+        set_weight_attrs(
+            expert_output_norm_scale,
+            {"weight_loader": lambda param, weight: default_weight_loader(param, weight[local_logical])},
+        )
+        routed_experts.register_parameter("expert_output_norm_scale", expert_output_norm_scale)
+        self.shared_expert = ErgoSharedExpert(
+            config,
+            non_expert_linear_quant_config(vllm_config.quant_config),
+            prefix=f"{prefix}.shared_expert",
+            reduce_results=False,
+        )
+        self._aux_stream = None if envs.VLLM_DISABLE_SHARED_EXPERTS_STREAM else aux_stream()
+        self._events = (torch.cuda.Event(), torch.cuda.Event())
+        self.shared_expert_output_norm = ErgoNormScale(hidden_size)
+
     def process_weights_after_loading(self) -> None:
         routed_experts = self.experts.routed_experts
         method = routed_experts.quant_method
