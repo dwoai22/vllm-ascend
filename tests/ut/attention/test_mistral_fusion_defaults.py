@@ -295,6 +295,7 @@ def test_mistral_device_operator_dispatch(monkeypatch, method, module, wrapper, 
     log_positions = torch.zeros(tokens)
     weight = torch.ones(heads)
     bias = torch.ones(heads)
+    args: tuple[torch.Tensor, ...]
     if module == "mla_q":
         args = (query, log_positions, weight, bias, table, table)
     elif module == "mla_k_rope":
