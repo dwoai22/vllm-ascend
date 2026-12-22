@@ -436,6 +436,8 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
         quant_description = getattr(vllm_config.quant_config, "quant_description", None) or {}
         self.group_size = quant_description.get("group_size", 32)
         self.w13_num_shards = w13_num_shards
+        if w13_num_shards == 1:
+            self.supported_non_gated_activations = frozenset({MoEActivation.RELU2_NO_MUL.value})
         self.use_expert_weight_list = vllm_config.parallel_config.enable_eplb is True
         self._dynamic_mx_quant_scale_alg = get_dynamic_mx_quant_scale_alg(vllm_config)
         self._act_quant_scale_alg = self._dynamic_mx_quant_scale_alg

@@ -19,6 +19,7 @@ from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
 from vllm_ascend.quantization.configs.modelopt_mxfp8_config import AscendModelOptMxFp8Config
 from vllm_ascend.quantization.method_adapters import AscendFusedMoEMethod
 from vllm_ascend.quantization.methods.w8a8 import w8a8_mxfp8
+from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicFusedMoEMethod
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 
@@ -42,7 +43,7 @@ def test_modelopt_mxfp8_w13_layout(activation, expected_rows):
         patch.object(w8a8_mxfp8, "require_mx_weight_format"),
         patch.object(w8a8_mxfp8, "get_dynamic_mx_quant_scale_alg", return_value=DynamicMXQuantScaleAlg.CEIL),
     ):
-        method = quant_config.get_quant_method(layer, "model.layers.1.feed_forward.experts")
+        method = layer._get_quant_method("model.layers.1.feed_forward.experts", quant_config, layer.moe_config)
 
     assert isinstance(method, AscendFusedMoEMethod)
     method.create_weights(
@@ -52,6 +53,29 @@ def test_modelopt_mxfp8_w13_layout(activation, expected_rows):
     assert layer.w13_weight_scale.shape == (3, expected_rows, 4)
     assert layer.w2_weight.shape == (3, 128, 64)
     assert layer.w2_weight_scale.shape == (3, 128, 2)
+
+
+@pytest.mark.parametrize("mxfp8", [False, True])
+def test_nongated_moe_rejects_two_shard_backend(mxfp8):
+    config = SimpleNamespace(quant_config=None, parallel_config=SimpleNamespace(enable_eplb=False))
+    layer = AscendRoutedExperts.__new__(AscendRoutedExperts)
+    torch.nn.Module.__init__(layer)
+    layer.moe_config = FusedMoEConfig.__new__(FusedMoEConfig)
+    layer.moe_config.activation = MoEActivation.RELU2_NO_MUL
+    if mxfp8:
+        with (
+            patch.object(w8a8_mxfp8, "get_current_vllm_config", return_value=config),
+            patch.object(w8a8_mxfp8, "require_mx_weight_format"),
+            patch.object(w8a8_mxfp8, "get_dynamic_mx_quant_scale_alg", return_value=DynamicMXQuantScaleAlg.CEIL),
+        ):
+            scheme = w8a8_mxfp8.AscendW8A8MXFP8DynamicFusedMoEMethod()
+    else:
+        scheme = AscendW8A8DynamicFusedMoEMethod.__new__(AscendW8A8DynamicFusedMoEMethod)
+    method = AscendFusedMoEMethod(scheme, layer.moe_config)
+    quant_config = SimpleNamespace(online_quantization_config=None, get_quant_method=lambda *_: method)
+
+    with pytest.raises(NotImplementedError, match="does not support non-gated activation relu2_no_mul"):
+        layer._get_quant_method("experts", quant_config, layer.moe_config)
 
 
 @pytest.mark.parametrize("prequantized", [True, False])
