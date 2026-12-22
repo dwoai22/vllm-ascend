@@ -22,6 +22,7 @@ from vllm_ascend.utils import (
     has_layer_idx,
     is_drafter_moe_model,
     is_moe_model,
+    requires_per_route_post_gemm2,
 )
 
 
@@ -86,25 +87,6 @@ def get_mrv2_in_profile_run() -> bool:
     return _MRV2_IN_PROFILE_RUN.get()
 
 
-def _requires_per_route_post_gemm2(vllm_config: VllmConfig, is_draft_model: bool) -> bool:
-    model_config = getattr(vllm_config, "model_config", None)
-    if is_draft_model:
-        speculative_config = getattr(vllm_config, "speculative_config", None)
-        model_config = getattr(speculative_config, "draft_model_config", None) or model_config
-    if getattr(model_config, "hf_config", None) is None:
-        return False
-
-    required = getattr(model_config, "_ascend_requires_per_route_post_gemm2", None)
-    if required is None:
-        from vllm.model_executor.model_loader.utils import get_model_cls
-
-        # Resolve the declaration for each model once, including when weight
-        # preparation needs it before the first forward.
-        required = getattr(get_model_cls(model_config), "requires_per_route_post_gemm2", False)
-        model_config._ascend_requires_per_route_post_gemm2 = required
-    return required
-
-
 @contextmanager
 def mrv2_draft_routing_context(draft_vllm_config: VllmConfig):
     """Give the platform hook the draft config before upstream builds the forward context."""
@@ -146,7 +128,7 @@ def use_cann_megamoe(vllm_config: VllmConfig, *, is_draft_model: bool = False) -
         and vllm_config.parallel_config.enable_expert_parallel
         and 1 < get_ep_group().world_size <= 64
         and getattr(vllm_config, "lora_config", None) is None
-        and not _requires_per_route_post_gemm2(vllm_config, is_draft_model)
+        and not requires_per_route_post_gemm2(vllm_config, is_draft_model)
     )
 
 
@@ -508,7 +490,7 @@ def select_moe_comm_method(
     if not vllm_config.parallel_config.enable_expert_parallel or get_ep_group().world_size == 1:
         moe_comm_type = MoECommType.ALLGATHER
     elif lora_config is not None and vllm_config.parallel_config.enable_expert_parallel:
-        if _requires_per_route_post_gemm2(vllm_config, is_draft_model):
+        if requires_per_route_post_gemm2(vllm_config, is_draft_model):
             raise NotImplementedError(
                 "LoRA with expert parallelism is unsupported for per-route post-GEMM2 normalization."
             )
@@ -517,7 +499,7 @@ def select_moe_comm_method(
         # is a single fused C++ op. This covers both normal model
         # forward and _dummy_run during profile_run.
         moe_comm_type = MoECommType.ALLTOALL
-    elif moe_comm_policy is MoECommPolicy.ALLGATHER or _requires_per_route_post_gemm2(vllm_config, is_draft_model):
+    elif moe_comm_policy is MoECommPolicy.ALLGATHER or requires_per_route_post_gemm2(vllm_config, is_draft_model):
         # Per-route finalization uses the all-gather routing metadata.
         moe_comm_type = MoECommType.ALLGATHER
     else:

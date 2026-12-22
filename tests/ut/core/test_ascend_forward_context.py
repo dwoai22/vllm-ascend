@@ -485,7 +485,6 @@ def test_model_post_gemm2_requirement_keeps_staged_dispatch(
     with pytest.raises(NotImplementedError, match="per-route post-GEMM2"):
         afc.select_moe_comm_method(num_tokens, config, is_draft_model=staged_draft)
     assert afc.select_moe_comm_method(num_tokens, config, is_draft_model=not staged_draft) == MoECommType.ALLTOALL
-    assert resolve.call_count == 2
 
 
 @pytest.mark.parametrize("draft", [False, True], ids=["target", "bf16_draft"])
