@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -52,19 +53,19 @@ def test_ergo_registration_and_decoder(monkeypatch):
         assert kwargs["moe_config_cls"] is ergo.AscendErgoMoEConfig
         experts = torch.nn.Module()
         routed = experts.routed_experts = torch.nn.Module()
-        routed.local_num_experts = kwargs["num_experts"]
-        routed.expert_map = None
+        routed.local_num_experts = 1
+        routed.expert_map = torch.tensor([-1, 0], dtype=torch.int32)
         routed.moe_config = kwargs["moe_config_cls"](
             num_experts=kwargs["num_experts"],
             experts_per_token=kwargs["top_k"],
             hidden_dim=kwargs["hidden_size"],
             intermediate_size=kwargs["intermediate_size"],
-            num_local_experts=kwargs["num_experts"],
+            num_local_experts=routed.local_num_experts,
             num_logical_experts=kwargs["num_experts"],
             activation=ergo.MoEActivation.from_str(kwargs["activation"]),
             device="npu",
             routing_method=RoutingMethodType.TopK,
-            moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+            moe_parallel_config=replace(FusedMoEParallelConfig.make_no_parallel(), ep_size=2, ep_rank=1, use_ep=True),
             in_dtype=torch.bfloat16,
         )
         assert routed.moe_config.w13_num_shards == 1
@@ -106,12 +107,12 @@ def test_ergo_registration_and_decoder(monkeypatch):
             is_checkpoint_mxfp8_serialized=True, kv_cache_quant_algo=None, exclude_modules=[]
         ),
         parallel_config=SimpleNamespace(
-            world_size_across_dp=1,
-            enable_expert_parallel=False,
+            world_size_across_dp=2,
+            enable_expert_parallel=True,
             enable_eplb=False,
             enable_elastic_ep=False,
             use_sequence_parallel_moe=False,
-            tensor_parallel_size=1,
+            tensor_parallel_size=2,
         ),
         kernel_config=SimpleNamespace(moe_backend="auto"),
         cache_config=None,
@@ -125,6 +126,12 @@ def test_ergo_registration_and_decoder(monkeypatch):
     assert isinstance(dense.feed_forward, ErgoMLP)
     assert isinstance(moe.feed_forward, ergo.AscendErgoMoE)
     assert model.moe_layers == [moe.feed_forward.experts]
+    assert moe.feed_forward.partial_outputs
+    assert not moe.feed_forward.tp_experts
+    scale = moe.feed_forward.experts.routed_experts.expert_output_norm_scale
+    checkpoint_scale = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+    scale.weight_loader(scale, checkpoint_scale)
+    torch.testing.assert_close(scale, checkpoint_scale[1:])
     with torch.no_grad():
         moe.feed_forward.shared_expert_output_norm.scale.fill_(1)
     for layer in (dense, moe):
@@ -136,6 +143,7 @@ def test_ergo_registration_and_decoder(monkeypatch):
     monkeypatch.setattr(ergo, "tensor_model_parallel_all_reduce", reduce)
     positions = torch.arange(2)
     inputs = torch.arange(8, dtype=torch.bfloat16).reshape(2, 4)
+    moe.feed_forward.partial_outputs = False
     output = model(None, positions, inputs_embeds=inputs)
     assert output.shape == inputs.shape
     assert reduce.call_count == 3

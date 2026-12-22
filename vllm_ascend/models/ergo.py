@@ -6,15 +6,12 @@ from torch.nn import functional as F
 from vllm import envs
 from vllm.config import VllmConfig
 from vllm.distributed import tensor_model_parallel_all_reduce
-from vllm.distributed.eplb.eplb_state import EplbState
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, MoERunner, RoutedScaleMode
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
-from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
-from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
@@ -73,7 +70,7 @@ class AscendErgoMoEConfig(FusedMoEConfig):
 
 class AscendErgoMoE(ErgoMoE):
     def __init__(self, vllm_config: VllmConfig, config: ErgoConfig, prefix: str) -> None:
-        # Mirror upstream construction to pass the Ascend-specific MoE config.
+        # Construct the supported fixed-placement MXFP8 MoE with a local config.
         torch.nn.Module.__init__(self)
         hidden_size = config.hidden_size
         num_experts = config.num_experts
@@ -84,15 +81,12 @@ class AscendErgoMoE(ErgoMoE):
         self.eps = config.rms_norm_eps
         parallel_config = vllm_config.parallel_config
         self.is_sequence_parallel = parallel_config.use_sequence_parallel_moe
-        enable_eplb = parallel_config.enable_eplb
         if parallel_config.enable_elastic_ep:
             raise NotImplementedError("Ergo does not support elastic EP yet.")
-        self.n_logical_experts = num_experts
-        self.n_redundant_experts = parallel_config.eplb_config.num_redundant_experts if enable_eplb else 0
-        self.n_physical_experts = num_experts + self.n_redundant_experts
+        self.n_logical_experts = self.n_physical_experts = num_experts
+        self.n_redundant_experts = 0
         self.top_k = config.num_experts_per_tok
         self.routed_scaling_factor = config.moe_routed_scaling_factor or 1.0
-        is_prequant_experts = isinstance(vllm_config.quant_config, (Mxfp4Config, ModelOptMxFp8Config))
 
         self.gate = GateLinear(
             hidden_size,
@@ -118,39 +112,26 @@ class AscendErgoMoE(ErgoMoE):
             is_sequence_parallel=self.is_sequence_parallel,
             ckpt_names=("up_proj", "down_proj", None),
             router_logits_dtype=torch.float32,
-            enable_eplb=enable_eplb,
-            num_redundant_experts=self.n_redundant_experts,
-            qat_activation_key=kMxfp8Dynamic if is_prequant_experts else None,
-            is_fused_checkpoint_transposed=not is_prequant_experts,
+            qat_activation_key=kMxfp8Dynamic,
+            is_fused_checkpoint_transposed=False,
             moe_config_cls=AscendErgoMoEConfig,
         )
         routed_experts = self.experts.routed_experts
         moe_parallel = routed_experts.moe_config.moe_parallel_config
-        self.tp_experts = moe_parallel.tp_size > 1
-        if self.tp_experts:
-            if moe_parallel.dp_size > 1 or self.is_sequence_parallel:
-                raise NotImplementedError(
-                    "Ergo's TP-sharded experts need DP=1 without sequence parallelism; "
-                    "enable expert parallelism instead."
-                )
-            routed_experts.moe_config.skip_final_all_reduce = True
+        # Multi-rank Ascend Ergo requires EP, so every routed expert has full rows.
+        self.tp_experts = False
         self.partial_outputs = (
             moe_parallel.use_ep and not moe_parallel.use_all2all_kernels and not self.is_sequence_parallel
         )
         if self.partial_outputs:
             routed_experts.moe_config.skip_final_all_reduce = True
-        self._tp_shared: torch.Tensor | None = None
         self.n_local_physical_experts = routed_experts.local_num_experts
-        physical_to_logical = EplbState.build_initial_global_physical_to_logical_map(
-            num_experts, self.n_redundant_experts
-        )
         expert_map = routed_experts.expert_map
-        local_physical = (
-            range(self.n_physical_experts)
+        local_logical = (
+            list(range(num_experts))
             if expert_map is None
             else expert_map.argsort()[-self.n_local_physical_experts :].tolist()
         )
-        local_logical = [physical_to_logical[p] for p in local_physical]
         expert_output_norm_scale = torch.nn.Parameter(
             torch.empty(self.n_local_physical_experts, hidden_size, dtype=torch.float32),
             requires_grad=False,
