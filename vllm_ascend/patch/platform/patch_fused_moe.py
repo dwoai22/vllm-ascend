@@ -61,7 +61,7 @@ class AscendNonGatedMoEConfig(FusedMoEConfig):
             if (
                 current_platform.device_type != "npu"
                 or self.activation != MoEActivation.RELU2_NO_MUL
-                or str(exc) != "is_act_and_mul=False is supported only for CUDA, XPU, ROCm and CPU for now"
+                or not str(exc).startswith("is_act_and_mul=False is supported only for ")
             ):
                 raise
 
