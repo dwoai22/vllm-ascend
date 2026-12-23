@@ -735,19 +735,21 @@ def test_forward_impl_hands_scale_to_router_before_routing(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("is_sequence_parallel", "output_is_reduced", "should_reduce"),
+    ("is_sequence_parallel", "output_is_reduced", "skip_final_all_reduce", "should_reduce"),
     [
-        (False, False, True),
-        (False, True, False),
-        (True, False, False),
-        (True, True, False),
+        (False, False, False, True),
+        (False, True, False, False),
+        (True, False, False, False),
+        (True, True, False, False),
+        (False, False, True, False),
     ],
 )
-def test_final_output_never_all_reduces_sequence_shards(
+def test_final_output_reduction_policy(
     monkeypatch,
     runtime_moe_all_reduce,
     is_sequence_parallel,
     output_is_reduced,
+    skip_final_all_reduce,
     should_reduce,
 ):
     runtime_moe_all_reduce.moe_comm_type = MoECommType.MC2 if output_is_reduced else MoECommType.ALLGATHER
@@ -760,6 +762,7 @@ def test_final_output_never_all_reduces_sequence_shards(
         tp_size=1,
         ep_size=2,
         tp_group=SimpleNamespace(world_size=2),
+        skip_final_all_reduce=skip_final_all_reduce,
     )
     runner.routed_output_transform = None
     runner.ascend_shared_experts = None
@@ -3917,6 +3920,7 @@ def test_maybe_all_reduce_graph_replay_preserves_shared_and_routed_outputs(
         tp_size=1,
         ep_size=tp_size,
         tp_group=SimpleNamespace(world_size=tp_size),
+        skip_final_all_reduce=False,
     )
     runner.routed_experts = SimpleNamespace(quant_method=SimpleNamespace(has_unpadded_output=False))
     runner.routed_scaling_factor = 1.0
