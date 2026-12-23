@@ -391,14 +391,16 @@ def test_ascend_unquantized_skips_upstream_modular_kernel_init():
     assert method.maybe_make_prepare_finalize() is None
 
 
-def test_ascend_routed_experts_uses_upstream_quant_method_resolution():
-    """Ascend must not override how a MoE layer resolves its quant method.
+def test_ascend_routed_experts_uses_upstream_quant_method_resolution(monkeypatch):
+    """Ascend delegates quantization selection to vLLM before validation."""
+    layer = AscendRoutedExperts.__new__(AscendRoutedExperts)
+    moe_config = SimpleNamespace(is_act_and_mul=True)
+    method = object()
+    resolve = MagicMock(return_value=method)
+    monkeypatch.setattr(routed_experts_module.RoutedExperts, "_get_quant_method", resolve)
 
-    ``RoutedExperts`` goes through vLLM's ``resolve_quant_method`` exactly like
-    Linear/Embedding layers; the only Ascend-specific step is swapping in the
-    unquantized method when the checkpoint carries no quantization config.
-    """
-    assert "_get_quant_method" not in AscendRoutedExperts.__dict__
+    assert layer._get_quant_method("experts", None, moe_config) is method
+    resolve.assert_called_once_with("experts", None, moe_config)
 
 
 @pytest.mark.parametrize("quant_config", [None, object()])
