@@ -930,7 +930,8 @@ class AscendConfig:
     expert_offload_config: ExpertOffloadConfig = dataclasses.field(default_factory=ExpertOffloadConfig)
 
     # ---- derived fields: sentinel default, after-validator overwrites ----
-    # This switches the prefill recurrence; keep opt-in until cold/cache-hit
+    # This switches the prefill recurrence. Mistral 5 asks for it whenever
+    # prefix caching is on; elsewhere it stays opt-in until cold/cache-hit
     # numerical equivalence and performance are qualified on supported NPUs.
     gdn_internal_prefill_checkpoints: bool = False
     enable_shared_expert_dp: bool = False

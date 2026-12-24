@@ -95,6 +95,7 @@ class TestMistral5Nano(unittest.TestCase):
             cache_config=CacheConfig(enable_prefix_caching=False),
             parallel_config=ParallelConfig(tensor_parallel_size=4, distributed_executor_backend="mp"),
             speculative_config=None,
+            additional_config={},
         )
         # --enforce-eager takes precedence even when a graph mode was supplied.
         Mistral5NanoConfig.verify_and_update_config(config)
@@ -147,6 +148,7 @@ class TestMistral5Nano(unittest.TestCase):
             cache_config=CacheConfig(enable_prefix_caching=True),
             parallel_config=ParallelConfig(tensor_parallel_size=1, distributed_executor_backend="mp"),
             speculative_config=None,
+            additional_config={},
         )
         Mistral5NanoConfig.verify_and_update_config(config)
         self.assertEqual(config.cache_config.mamba_ssm_cache_dtype, "float32")
@@ -162,6 +164,30 @@ class TestMistral5Nano(unittest.TestCase):
         config.speculative_config = SimpleNamespace()
         with self.assertRaisesRegex(ValueError, "speculative"):
             Mistral5NanoConfig.verify_and_update_config(config)
+
+    def test_prefix_caching_asks_for_internal_checkpoints(self):
+        config = SimpleNamespace(
+            model_config=SimpleNamespace(enforce_eager=True),
+            compilation_config=CompilationConfig(),
+            cache_config=CacheConfig(enable_prefix_caching=True),
+            parallel_config=ParallelConfig(tensor_parallel_size=8, distributed_executor_backend="mp"),
+            speculative_config=None,
+            additional_config={},
+        )
+        checkpoints = "gdn_internal_prefill_checkpoints"
+        # Whatever the parallel size and the checkpoint: the layers' own
+        # capability gate decides which of them can export.
+        Mistral5NanoConfig.verify_and_update_config(config)
+        self.assertIs(config.additional_config[checkpoints], True)
+        # An explicit choice stands.
+        config.additional_config[checkpoints] = False
+        Mistral5NanoConfig.verify_and_update_config(config)
+        self.assertIs(config.additional_config[checkpoints], False)
+        # With no warm cache there are no aligned splits to avoid.
+        config.additional_config.clear()
+        config.cache_config = CacheConfig(enable_prefix_caching=False)
+        Mistral5NanoConfig.verify_and_update_config(config)
+        self.assertNotIn(checkpoints, config.additional_config)
 
     def test_gdp_checkpoints_snapshot_padded_values_and_store_cache_rows(self):
         attention = self._import_nano("attention")

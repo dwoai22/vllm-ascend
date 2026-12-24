@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import torch
 from vllm.config import CompilationMode, CUDAGraphMode
+from vllm.logger import logger
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 
 NANO_ARCHITECTURES = tuple(f"Mistral5For{task}" for task in ("CausalLM", "ConditionalGeneration"))
@@ -78,6 +79,17 @@ class Mistral5NanoConfig(VerifyAndUpdateConfig):
             if compilation.cudagraph_mode not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY):
                 raise ValueError("Mistral 5 supports eager execution or FULL_DECODE_ONLY ACLGraph")
         cache.mamba_ssm_cache_dtype = "float32"
+        # A prefill writes its recurrent state when it ends, so prefix caching
+        # otherwise makes the scheduler end every chunk at the reusable prefix.
+        # Ask for in-flight checkpoints instead; the shared capability gate
+        # still decides which layers can export them.
+        checkpoints = "gdn_internal_prefill_checkpoints"
+        extra = vllm_config.additional_config
+        if cache.enable_prefix_caching and isinstance(extra, dict) and checkpoints not in extra:
+            extra[checkpoints] = True
+            logger.info_once(
+                "Mistral 5 prefix caching enables %s. Pass false to keep aligned prefill splits.", checkpoints
+            )
         # vLLM runs the shared hybrid cache hook after this model-specific hook.
 
 
