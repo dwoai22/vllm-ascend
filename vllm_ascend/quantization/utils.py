@@ -64,7 +64,7 @@ def get_dynamic_mx_quant_scale_alg(vllm_config=None, dst_type=None) -> int:
     if not get_current_hardware_profile().supports(HardwareCapability.DYNAMIC_MX_QUANT_SCALE_ALG_ONE):
         return DynamicMXQuantScaleAlg.MAX_EXPONENT
 
-    scale_alg = None
+    scale_alg: int | None = None
     if vllm_config is None:
         from vllm.forward_context import get_forward_context, is_forward_context_available
 

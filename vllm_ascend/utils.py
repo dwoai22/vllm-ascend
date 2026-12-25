@@ -1411,7 +1411,7 @@ def requires_per_route_post_gemm2(vllm_config: VllmConfig, is_draft_model: bool)
     if is_draft_model:
         speculative_config = getattr(vllm_config, "speculative_config", None)
         model_config = getattr(speculative_config, "draft_model_config", None) or model_config
-    if getattr(model_config, "hf_config", None) is None:
+    if model_config is None or getattr(model_config, "hf_config", None) is None:
         return False
 
     required = getattr(model_config, "_ascend_requires_per_route_post_gemm2", None)
